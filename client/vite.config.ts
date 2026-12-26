@@ -21,7 +21,8 @@ export default defineConfig(({ mode }) => {
         devOptions: {
           enabled: true,
         },
-        includeAssets: ["bigxi.png"],
+        // Prevent duplicate PNG precache entries since workbox.globPatterns already matches *.png
+        includeManifestIcons: false,
         manifest: {
           name: "BigStone Task Manager",
           short_name: "BigStone",
@@ -54,6 +55,8 @@ export default defineConfig(({ mode }) => {
             "**/*.{js,css,html,ico,png,svg,webp,jpg,jpeg,gif,woff,woff2,ttf,eot}",
           ],
           navigateFallback: "/index.html",
+          // Exclude API navigation routes (e.g. authenticated attachment downloads) from SPA HTML fallback
+          navigateFallbackDenylist: [/^\/api\//],
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,
@@ -130,11 +133,6 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true,
           secure: false,
         },
-        "/uploads": {
-          target: `http://localhost:${serverPort}`,
-          changeOrigin: true,
-          secure: false,
-        },
       },
     },
     preview: {
@@ -143,11 +141,6 @@ export default defineConfig(({ mode }) => {
       allowedHosts: true,
       proxy: {
         "/api": {
-          target: `http://localhost:${serverPort}`,
-          changeOrigin: true,
-          secure: false,
-        },
-        "/uploads": {
           target: `http://localhost:${serverPort}`,
           changeOrigin: true,
           secure: false,

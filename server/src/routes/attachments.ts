@@ -1,8 +1,9 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { v7 as uuidv7 } from "uuid";
+import { BadRequestError } from "@zebra/core/server";
 import db from "../db/database";
 import { requireAdmin } from "../middleware/auth";
 
@@ -11,12 +12,33 @@ const router = Router();
 // Require admin auth across all attachment endpoints including downloads
 router.use(requireAdmin);
 
-const uploadDir = path.resolve(__dirname, "../../data/uploads");
+const uploadDir =
+  process.env.UPLOAD_DIR || path.resolve(__dirname, "../../data/uploads");
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
 const SAFE_EXT_REGEX = /^\.[a-zA-Z0-9]{1,10}$/;
+const MAX_ATTACHMENTS_PER_GROUP = 20;
+const MAX_ORIGINAL_NAME_LENGTH = 255;
+
+// Block active web/script and executable extensions from being stored or served
+const BLOCKED_EXTENSIONS = new Set([
+  ".html",
+  ".htm",
+  ".svg",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".exe",
+  ".sh",
+  ".bat",
+  ".cmd",
+  ".com",
+  ".pif",
+  ".vbs",
+  ".ps1",
+]);
 
 function resolveSafeUploadPath(filename: string): string | null {
   const safeName = path.basename(filename);
@@ -25,6 +47,52 @@ function resolveSafeUploadPath(filename: string): string | null {
     return null;
   }
   return resolved;
+}
+
+/** Decode Latin-1 multipart filename to UTF-8, strip control characters & path separators, and cap length. */
+export function sanitizeOriginalName(rawLatin1Name: string): string {
+  const decoded = Buffer.from(rawLatin1Name, "latin1").toString("utf8");
+  const withoutControlChars = Array.from(decoded)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join("");
+  const cleaned = withoutControlChars.replace(/[/\\]/g, "_").trim();
+  return (cleaned || "attachment").slice(0, MAX_ORIGINAL_NAME_LENGTH);
+}
+
+/** Verify group existence and attachment quota BEFORE multer writes the uploaded file to disk. */
+function validateGroupBeforeUpload(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) {
+  const { groupId } = req.params;
+  try {
+    const groupExists = db
+      .prepare("SELECT id FROM todo_groups WHERE id = ?")
+      .get(groupId);
+    if (!groupExists) {
+      return res.status(404).json({ error: "Todo group not found" });
+    }
+
+    const countRow = db
+      .prepare(
+        "SELECT COUNT(*) as count FROM todo_attachments WHERE groupId = ?",
+      )
+      .get(groupId) as { count: number } | undefined;
+    if ((countRow?.count ?? 0) >= MAX_ATTACHMENTS_PER_GROUP) {
+      return res.status(400).json({
+        error: `Maximum of ${MAX_ATTACHMENTS_PER_GROUP} attachments per task exceeded`,
+      });
+    }
+
+    next();
+  } catch (err) {
+    console.error("[Attachments] Pre-upload validation failed:", err);
+    return res.status(500).json({ error: "Failed to validate todo group" });
+  }
 }
 
 const storage = multer.diskStorage({
@@ -42,11 +110,19 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (BLOCKED_EXTENSIONS.has(ext)) {
+      return cb(new BadRequestError(`File type '${ext}' is not allowed`));
+    }
+    cb(null, true);
+  },
 });
 
 // Upload attachment
 router.post(
   "/:groupId",
+  validateGroupBeforeUpload,
   upload.single("file"),
   (req: Request, res: Response) => {
     const { groupId } = req.params;
@@ -56,48 +132,66 @@ router.post(
       return res.status(400).json({ error: "No file uploaded" });
     }
 
-    // Decode UTF-8 original filename (multer defaults to Latin-1 header decoding, corrupting Korean names)
-    const decodedOriginalName = Buffer.from(
-      file.originalname,
-      "latin1",
-    ).toString("utf8");
+    const sanitizedOriginalName = sanitizeOriginalName(file.originalname);
     const attachmentId = uuidv7();
     const createdAt = new Date().toISOString();
 
     try {
-      const groupExists = db
-        .prepare("SELECT id FROM todo_groups WHERE id = ?")
-        .get(groupId);
-      if (!groupExists) {
+      // Re-verify existence and quota atomically in case of concurrent uploads
+      const insertTx = db.transaction((): { ok: boolean; error?: string } => {
+        const groupExists = db
+          .prepare("SELECT id FROM todo_groups WHERE id = ?")
+          .get(groupId);
+        if (!groupExists) {
+          return { ok: false, error: "Todo group not found" };
+        }
+        const countRow = db
+          .prepare(
+            "SELECT COUNT(*) as count FROM todo_attachments WHERE groupId = ?",
+          )
+          .get(groupId) as { count: number } | undefined;
+        if ((countRow?.count ?? 0) >= MAX_ATTACHMENTS_PER_GROUP) {
+          return {
+            ok: false,
+            error: `Maximum of ${MAX_ATTACHMENTS_PER_GROUP} attachments per task exceeded`,
+          };
+        }
+
+        db.prepare(
+          `INSERT INTO todo_attachments (id, groupId, originalName, filename, size, createdAt)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(
+          attachmentId,
+          groupId,
+          sanitizedOriginalName,
+          file.filename,
+          file.size,
+          createdAt,
+        );
+        return { ok: true };
+      });
+
+      const outcome = insertTx();
+      if (!outcome.ok) {
         try {
           fs.unlinkSync(file.path);
         } catch {
           /* ignore */
         }
-        return res.status(404).json({ error: "Todo group not found" });
+        const status = outcome.error === "Todo group not found" ? 404 : 400;
+        return res.status(status).json({ error: outcome.error });
       }
-
-      db.prepare(
-        `INSERT INTO todo_attachments (id, groupId, originalName, filename, size, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(
-        attachmentId,
-        groupId,
-        decodedOriginalName,
-        file.filename,
-        file.size,
-        createdAt,
-      );
 
       res.status(201).json({
         id: attachmentId,
         groupId,
-        originalName: decodedOriginalName,
+        originalName: sanitizedOriginalName,
         filename: file.filename,
         size: file.size,
         createdAt,
       });
-    } catch {
+    } catch (err) {
+      console.error("[Attachments] Failed to save attachment:", err);
       try {
         fs.unlinkSync(file.path);
       } catch {
@@ -134,7 +228,8 @@ router.get("/:id/download", (req: Request, res: Response) => {
         }
       }
     });
-  } catch {
+  } catch (err) {
+    console.error("[Attachments] Failed to download attachment:", err);
     res.status(500).json({ error: "Failed to download attachment" });
   }
 });
@@ -161,7 +256,8 @@ router.delete("/:id", (req: Request, res: Response) => {
     }
 
     res.json({ message: "Attachment deleted successfully" });
-  } catch {
+  } catch (err) {
+    console.error("[Attachments] Failed to delete attachment:", err);
     res.status(500).json({ error: "Failed to delete attachment" });
   }
 });

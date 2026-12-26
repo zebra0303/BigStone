@@ -1,4 +1,4 @@
-import { apiClient } from "@/shared/api/client";
+import { apiClient } from "@/shared/api";
 import { z } from "zod";
 import { format } from "date-fns";
 import type { Todo } from "../model/types";

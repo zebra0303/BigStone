@@ -39,6 +39,15 @@ export function bumpAdminTokenVersion(): number {
   return next;
 }
 
+/** Derive cookie Secure flag consistently across issue and clear operations. */
+export function isCookieSecure(): boolean {
+  return (
+    process.env.COOKIE_SECURE !== "false" &&
+    (process.env.NODE_ENV === "production" ||
+      process.env.COOKIE_SECURE === "true")
+  );
+}
+
 /** Sign and attach a fresh HttpOnly admin JWT cookie. */
 export function issueAdminCookie(
   res: Response,
@@ -50,7 +59,7 @@ export function issueAdminCookie(
   if (typeof res.cookie === "function") {
     res.cookie("admin_token", token, {
       httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
+      secure: isCookieSecure(),
       sameSite: "strict",
       maxAge: COOKIE_MAX_AGE_MS,
     });
@@ -72,7 +81,10 @@ export function isAdminRequest(req: Request): boolean {
     const decoded = jwt.verify(token, JWT_SECRET) as AdminJwtPayload;
     if (decoded.role !== "admin") return false;
     const currentVer = getAdminTokenVersion();
-    if (decoded.ver !== undefined && decoded.ver !== currentVer) return false;
+    // Require numeric token version claim to close legacy unversioned token revocation bypass
+    if (typeof decoded.ver !== "number" || decoded.ver !== currentVer) {
+      return false;
+    }
     return true;
   } catch {
     return false;
@@ -109,7 +121,8 @@ export const requireAdmin = (
     }
 
     const currentVer = getAdminTokenVersion();
-    if (decoded.ver !== undefined && decoded.ver !== currentVer) {
+    // Require numeric token version claim to close legacy unversioned token revocation bypass
+    if (typeof decoded.ver !== "number" || decoded.ver !== currentVer) {
       return res.status(401).json({ error: "Session has been revoked" });
     }
 

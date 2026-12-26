@@ -2,12 +2,14 @@ import Database from "better-sqlite3";
 import path from "path";
 import fs from "fs";
 
-const dbPath = path.resolve(__dirname, "../../data/database.sqlite");
-const dbDir = path.dirname(dbPath);
-
-// Ensure that the directory for the database file exists
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
+// Allow overriding DB path (e.g. ":memory:" in integration tests) while defaulting to data/database.sqlite
+const dbPath =
+  process.env.DB_PATH || path.resolve(__dirname, "../../data/database.sqlite");
+if (dbPath !== ":memory:") {
+  const dbDir = path.dirname(dbPath);
+  if (!fs.existsSync(dbDir)) {
+    fs.mkdirSync(dbDir, { recursive: true });
+  }
 }
 
 const db = new Database(dbPath);
@@ -117,11 +119,13 @@ db.exec(`
   )
 `);
 
-// Indexes for common query/join patterns (eliminates O(N*M) scans on attachments and due dates)
+// Indexes for common query/join patterns (eliminates O(N*M) scans on attachments, Slack cron, and due dates)
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_todos_group_id ON todos(groupId);
   CREATE INDEX IF NOT EXISTS idx_todos_due_date ON todos(dueDate);
   CREATE INDEX IF NOT EXISTS idx_todos_group_due ON todos(groupId, dueDate);
+  CREATE INDEX IF NOT EXISTS idx_todos_due_status ON todos(dueDate, status);
+  CREATE INDEX IF NOT EXISTS idx_todo_groups_slack ON todo_groups(slackEnabled, slackNotificationTime);
   CREATE INDEX IF NOT EXISTS idx_todo_attachments_group_id ON todo_attachments(groupId);
 `);
 

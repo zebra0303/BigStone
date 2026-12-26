@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { format, startOfDay } from "date-fns";
-import type { Todo } from "@/entities/todo/model/types";
+import type { Todo } from "@/entities/todo";
 import { safeParseDate, getNextOccurrence } from "@/shared/lib";
 
 /**
@@ -13,6 +13,11 @@ import { safeParseDate, getNextOccurrence } from "@/shared/lib";
  */
 export function useProjectedTodos(todos: Todo[], displayDates: Date[]) {
   return useMemo(() => {
+    // Precompute formatted display dates in O(D) instead of calling format() inside O(N*D) .some()
+    const displayDateSet = new Set(
+      displayDates.map((d) => format(d, "yyyy-MM-dd")),
+    );
+
     // 1. Filter valid tasks for the current view
     const validTodos = todos.filter((todo) => {
       // Non-done tasks should always be considered (to handle overdue cases)
@@ -23,7 +28,7 @@ export function useProjectedTodos(todos: Todo[], displayDates: Date[]) {
 
       // Done tasks are only relevant if they align with the current display range
       const dueDateStr = format(safeParseDate(todo.dueDate), "yyyy-MM-dd");
-      return displayDates.some((d) => format(d, "yyyy-MM-dd") === dueDateStr);
+      return displayDateSet.has(dueDateStr);
     });
 
     // 2. Generate Virtual Projections for Recurring tasks
@@ -58,7 +63,7 @@ export function useProjectedTodos(todos: Todo[], displayDates: Date[]) {
       if (todo.status !== "DONE" && todo.recurring.type !== "NONE") {
         let currentRefDate = safeParseDate(todo.dueDate);
         let projectionCount = 0;
-        let runningOccurences = todo.recurring.occurrenceCount || 1;
+        let runningOccurrences = todo.recurring.occurrenceCount || 1;
 
         // Limit iterations to prevent infinite loops (e.g., 1000 = ~3 years for daily)
         while (projectionCount < 1000) {
@@ -83,25 +88,27 @@ export function useProjectedTodos(todos: Todo[], displayDates: Date[]) {
             if (nextDateMs > endLimitMs) break;
           }
 
-          if (
-            todo.recurring.endOption === "OCCURRENCES" &&
-            todo.recurring.endOccurrences
-          ) {
-            if (runningOccurences >= todo.recurring.endOccurrences) break;
-          }
-
           if (todo.groupId) {
             if (activeDatesPerGroup.get(todo.groupId)?.has(nextDateStr)) {
               // Another active real task exists here; let that real task continue projecting
               break;
             }
             if (doneDatesPerGroup.get(todo.groupId)?.has(nextDateStr)) {
-              // Early-completed occurrence exists on this date: skip rendering virtual duplicate and keep advancing
+              // Early-completed occurrence is already included in server occurrenceCount; skip without double-counting
               currentRefDate = nextDate;
               projectionCount++;
-              runningOccurences++;
               continue;
             }
+          }
+
+          if (
+            todo.recurring.endOption === "OCCURRENCES" &&
+            todo.recurring.endOccurrences
+          ) {
+            if (runningOccurrences >= todo.recurring.endOccurrences) break;
+          }
+
+          if (todo.groupId) {
             if (!activeDatesPerGroup.has(todo.groupId)) {
               activeDatesPerGroup.set(todo.groupId, new Set());
             }
@@ -122,7 +129,7 @@ export function useProjectedTodos(todos: Todo[], displayDates: Date[]) {
 
           currentRefDate = nextDate;
           projectionCount++;
-          runningOccurences++;
+          runningOccurrences++;
         }
       }
     });

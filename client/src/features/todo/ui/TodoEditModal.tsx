@@ -1,26 +1,49 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useId } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   Todo,
   RecurringType,
   RecurringEndOption,
   TodoPriority,
-} from "@/entities/todo/model/types";
+} from "@/entities/todo";
 import {
   useUpdateTodoStatus,
   useUploadAttachment,
   useDeleteAttachment,
-} from "@/features/todo/model/hooks";
-import { Button, Input, Textarea } from "@zebra/core/client";
-import { Select } from "@/shared/ui";
+} from "../model/hooks";
+import {
+  Button,
+  ConfirmModal,
+  Input,
+  Modal,
+  Textarea,
+} from "@zebra/core/client";
+import { Select, useToast } from "@/shared/ui";
 import { PrioritySelect } from "./PrioritySelect";
 import { format } from "date-fns";
 import { X, Paperclip, Loader2, Pin } from "lucide-react";
-import { getNextValidDueDate, safeParseDate, cn } from "@/shared/lib";
+import {
+  getNextValidDueDate,
+  safeParseDate,
+  getErrorMessage,
+  cn,
+} from "@/shared/lib";
 
 interface TodoEditModalProps {
   todo: Todo;
   onClose: () => void;
+}
+
+/** Parse numeric form inputs safely without ever storing NaN in state. */
+function parseClampedInt(
+  raw: string,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
 }
 
 export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
@@ -28,8 +51,10 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
   const updateTodo = useUpdateTodoStatus();
   const uploadAttachment = useUploadAttachment();
   const deleteAttachment = useDeleteAttachment();
+  const showToast = useToast((s) => s.showToast);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const formId = useId();
 
   const DAYS_OF_WEEK = [
     { value: 0, label: t("common.days.sun", "일") },
@@ -46,7 +71,12 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
   const [priority, setPriority] = useState<TodoPriority>(
     todo.priority || (todo.isImportant ? "HIGH" : "MEDIUM"),
   );
-  const [errors, setErrors] = useState<{ title?: string }>({});
+  const [errors, setErrors] = useState<{ title?: string; weeklyDays?: string }>(
+    {},
+  );
+  const [deleteAttachmentId, setDeleteAttachmentId] = useState<string | null>(
+    null,
+  );
 
   const [slackEnabled, setSlackEnabled] = useState(
     todo.slackNotification?.enabled || false,
@@ -57,12 +87,13 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
 
   const [isPinned, setIsPinned] = useState(todo.isPinned || false);
 
-  const originalDateStr = format(
-    safeParseDate(todo.recurring.startDate || todo.dueDate),
-    "yyyy-MM-dd",
-  );
-
+  // Initialize from todo.dueDate (not recurring.startDate) so editing an instance never shifts it backward
+  const originalDateStr = format(safeParseDate(todo.dueDate), "yyyy-MM-dd");
   const [dueDate, setDueDate] = useState(originalDateStr);
+  const dueDateRef = useRef(dueDate);
+  useEffect(() => {
+    dueDateRef.current = dueDate;
+  }, [dueDate]);
 
   const [recurring, setRecurring] = useState<RecurringType>(
     todo.recurring.type,
@@ -104,20 +135,10 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
 
   // Auto-focus on open
   useEffect(() => {
-    if (titleInputRef.current) {
-      titleInputRef.current.focus();
-    }
+    titleInputRef.current?.focus();
   }, []);
 
-  // Prevent background scrolling
-  useEffect(() => {
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = "unset";
-    };
-  }, []);
-
-  // Skip auto-updating dueDate on initial mount so opening the edit modal never shifts an existing recurring task
+  // Skip auto-updating dueDate on initial mount; anchor subsequent recurrence edits on current dueDate
   const isFirstRecurringRender = useRef(true);
   useEffect(() => {
     if (isFirstRecurringRender.current) {
@@ -125,7 +146,7 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
       return;
     }
     if (recurring === "NONE") return;
-    const nextDate = getNextValidDueDate(new Date(), {
+    const nextDate = getNextValidDueDate(dueDateRef.current, {
       type: recurring,
       weeklyDays: recurring === "WEEKLY" ? weeklyDays : undefined,
       monthlyDay:
@@ -143,8 +164,10 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
       yearlyMonth: recurring === "YEARLY" ? yearlyMonth : undefined,
       yearlyDay: recurring === "YEARLY" ? yearlyDay : undefined,
     });
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- syncs dueDate with recurring config
-    setDueDate(format(nextDate, "yyyy-MM-dd"));
+    const nextDateStr = format(nextDate, "yyyy-MM-dd");
+    if (nextDateStr !== dueDateRef.current) {
+      setDueDate(nextDateStr);
+    }
   }, [
     recurring,
     weeklyDays,
@@ -157,17 +180,20 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
   ]);
 
   const handleDayToggle = (day: number) => {
-    setWeeklyDays((prev) =>
-      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day],
-    );
+    setWeeklyDays((prev) => {
+      const next = prev.includes(day)
+        ? prev.filter((d) => d !== day)
+        : [...prev, day];
+      if (next.length > 0) {
+        setErrors((e) => ({ ...e, weeklyDays: undefined }));
+      }
+      return next;
+    });
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
 
-    // For attachments, we need the true group ID.
-    // Virtual tasks have 'groupId' field populated from DB fetch in backend.
-    // If not, we fallback to parsing the id.
     const realGroupId =
       todo.groupId ||
       (todo.id.startsWith("virtual-")
@@ -176,24 +202,46 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
 
     const file = e.target.files[0];
 
-    // Max size 10MB check
     if (file.size > 10 * 1024 * 1024) {
-      alert("File size exceeds 10MB limit.");
+      showToast(
+        t("task.file_size_limit", "파일 크기는 10MB를 초과할 수 없습니다."),
+        "error",
+      );
       return;
     }
 
-    uploadAttachment.mutate({ groupId: realGroupId, file });
+    uploadAttachment.mutate(
+      { groupId: realGroupId, file },
+      {
+        onError: (err) => {
+          showToast(
+            getErrorMessage(
+              err,
+              t("task.upload_failed", "일부 첨부파일 업로드에 실패했습니다."),
+            ),
+            "error",
+          );
+        },
+      },
+    );
 
-    // Reset input
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
   };
 
-  const handleFileDelete = (attachmentId: string) => {
-    if (window.confirm("Are you sure you want to delete this attachment?")) {
-      deleteAttachment.mutate(attachmentId);
-    }
+  const handleConfirmDeleteAttachment = () => {
+    if (!deleteAttachmentId) return;
+    const idToDelete = deleteAttachmentId;
+    setDeleteAttachmentId(null);
+    deleteAttachment.mutate(idToDelete, {
+      onError: (err) => {
+        showToast(
+          getErrorMessage(err, t("common.delete_failed", "삭제 실패")),
+          "error",
+        );
+      },
+    });
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -205,10 +253,18 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
       return;
     }
 
+    if (!isPinned && recurring === "WEEKLY" && weeklyDays.length === 0) {
+      setErrors({
+        weeklyDays: t(
+          "task.weekly_days_required",
+          "반복 요일을 하나 이상 선택해주세요.",
+        ),
+      });
+      return;
+    }
+
     if (updateTodo.isPending) return;
 
-    // If it's a virtual projection, extract the original base ID to update the actual recurring series
-    // Format: "virtual-{uuid}-{projectionCount}"
     const realId = todo.id.startsWith("virtual-")
       ? todo.id.replace(/^virtual-/, "").replace(/-\d+$/, "")
       : todo.id;
@@ -219,15 +275,13 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
         updates: {
           title: title.trim(),
           description: description.trim(),
-          isImportant: priority === "HIGH", // legacy fallback
+          isImportant: priority === "HIGH",
           isPinned,
           priority,
           slackNotification: {
             enabled: slackEnabled,
             time: slackTime,
           },
-          // Only update the instance's dueDate if the user actually modified the date input.
-          // Otherwise, it might erroneously pull the recurring series' startDate and move the current instance backwards.
           ...(dueDate !== originalDateStr
             ? {
                 dueDate: getNextValidDueDate(dueDate, {
@@ -267,7 +321,7 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                 : undefined,
             yearlyMonth: recurring === "YEARLY" ? yearlyMonth : undefined,
             yearlyDay: recurring === "YEARLY" ? yearlyDay : undefined,
-            startDate: recurring !== "NONE" ? dueDate : undefined, // Inherit dueDate as anchor
+            startDate: recurring !== "NONE" ? dueDate : undefined,
             endOption: recurring !== "NONE" ? endOption : "NONE",
             endDate: endOption === "DATE" ? endDate : undefined,
             endOccurrences:
@@ -279,36 +333,29 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
         onSuccess: () => {
           onClose();
         },
+        onError: (err) => {
+          showToast(
+            getErrorMessage(err, t("common.save_failed", "저장 실패")),
+            "error",
+          );
+        },
       },
     );
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 sm:p-6 shadow-2xl backdrop-blur-sm">
-      <div
-        className="w-full max-w-2xl bg-card text-card-foreground rounded-xl shadow-xl flex flex-col max-h-[90vh] overflow-hidden border border-border"
-        onClick={(e) => e.stopPropagation()}
+    <>
+      <Modal
+        isOpen={true}
+        onClose={onClose}
+        title={t("task.edit_task")}
+        closeLabel={t("common.close", "닫기")}
+        className="max-w-2xl"
       >
-        <div className="flex items-center justify-between p-4 border-b border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/50">
-          <div className="flex items-center gap-2">
-            <img
-              src="/bigxi.png"
-              alt="BigXi"
-              title={t("common.bigxi_title")}
-              className="h-6 w-6 object-contain"
-            />
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-              {t("task.edit_task")}
-            </h2>
-          </div>
-          <Button type="button" variant="ghost" size="icon" onClick={onClose}>
-            <X className="h-5 w-5 text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100" />
-          </Button>
-        </div>
-
         <form
+          id={formId}
           onSubmit={handleSubmit}
-          className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col gap-5 bg-white dark:bg-gray-900"
+          className="flex flex-col gap-5 pt-1"
         >
           <div className="flex flex-col gap-4 sm:flex-row items-start">
             <div className="flex-1 w-full flex flex-col gap-1.5">
@@ -321,6 +368,8 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                     setErrors((prev) => ({ ...prev, title: undefined }));
                 }}
                 placeholder={t("task.title_placeholder")}
+                aria-label={t("task.title_placeholder")}
+                aria-invalid={Boolean(errors.title)}
                 className={cn(
                   "w-full",
                   errors.title &&
@@ -328,7 +377,10 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                 )}
               />
               {errors.title && (
-                <span className="text-xs text-red-500 font-medium px-1 animate-in fade-in slide-in-from-top-1">
+                <span
+                  role="alert"
+                  className="text-xs text-red-500 font-medium px-1 animate-in fade-in slide-in-from-top-1"
+                >
                   {errors.title}
                 </span>
               )}
@@ -345,6 +397,7 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder={t("task.desc_placeholder")}
+              aria-label={t("task.desc_placeholder")}
               className="resize-y min-h-[100px]"
             />
 
@@ -359,9 +412,12 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                 disabled={uploadAttachment.isPending}
               >
                 {uploadAttachment.isPending ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <Loader2
+                    className="h-4 w-4 animate-spin"
+                    aria-hidden="true"
+                  />
                 ) : (
-                  <Paperclip className="h-4 w-4" />
+                  <Paperclip className="h-4 w-4" aria-hidden="true" />
                 )}
                 {t("task.attach_file", "파일 첨부")}
               </Button>
@@ -382,7 +438,10 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                     className="flex items-center justify-between bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-md p-2 text-sm"
                   >
                     <div className="flex items-center gap-2 overflow-hidden">
-                      <Paperclip className="h-4 w-4 text-gray-400 shrink-0" />
+                      <Paperclip
+                        className="h-4 w-4 text-gray-400 shrink-0"
+                        aria-hidden="true"
+                      />
                       <a
                         href={`/api/todos/attachments/${att.id}/download`}
                         target="_blank"
@@ -400,10 +459,11 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                       variant="ghost"
                       size="icon"
                       className="h-6 w-6 text-gray-400 hover:text-red-500"
-                      onClick={() => handleFileDelete(att.id)}
+                      aria-label={`${t("task.remove_attachment", "첨부파일 제거")}: ${att.originalName}`}
+                      onClick={() => setDeleteAttachmentId(att.id)}
                       disabled={deleteAttachment.isPending}
                     >
-                      <X className="h-3.5 w-3.5" />
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </Button>
                   </div>
                 ))}
@@ -415,10 +475,14 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
           <div className="flex items-center gap-3">
             <button
               type="button"
+              aria-pressed={isPinned}
               onClick={() => {
                 const next = !isPinned;
                 setIsPinned(next);
-                if (next) setRecurring("NONE");
+                if (next) {
+                  setRecurring("NONE");
+                  setErrors((prev) => ({ ...prev, weeklyDays: undefined }));
+                }
               }}
               className={cn(
                 "flex items-center gap-2 px-3 py-2 rounded-lg border text-sm font-medium transition-all",
@@ -427,7 +491,10 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                   : "border-gray-200 bg-white text-gray-500 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-400 hover:border-gray-300 dark:hover:border-gray-600",
               )}
             >
-              <Pin className={cn("h-4 w-4", isPinned && "fill-current")} />
+              <Pin
+                className={cn("h-4 w-4", isPinned && "fill-current")}
+                aria-hidden="true"
+              />
               {t("task.pin", "고정")}
             </button>
             {isPinned && (
@@ -439,12 +506,16 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
 
           <div className="flex flex-col sm:flex-row gap-4 items-end sm:items-center">
             <div className="w-full sm:w-auto flex-1 sm:flex-none">
-              <label className="text-xs font-semibold text-gray-500 dark:text-gray-400 mb-1.5 block uppercase tracking-wider">
+              <label
+                htmlFor={`${formId}-due-date`}
+                className="text-xs font-semibold text-gray-500 dark:text-gray-400 mb-1.5 block uppercase tracking-wider"
+              >
                 {isPinned
                   ? t("task.pin_start_date", "시작일")
                   : t("common.date", "일자")}
               </label>
               <Input
+                id={`${formId}-due-date`}
                 type="date"
                 value={dueDate}
                 onChange={(e) => setDueDate(e.target.value)}
@@ -453,14 +524,19 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
             </div>
             {!isPinned && (
               <div className="w-full sm:w-auto flex-1 sm:flex-none">
-                <label className="text-xs font-semibold text-gray-500 dark:text-gray-400 mb-1.5 block uppercase tracking-wider">
+                <label
+                  htmlFor={`${formId}-repeat`}
+                  className="text-xs font-semibold text-gray-500 dark:text-gray-400 mb-1.5 block uppercase tracking-wider"
+                >
                   {t("common.repeat", "반복")}
                 </label>
                 <Select
+                  id={`${formId}-repeat`}
                   value={recurring}
-                  onChange={(e) =>
-                    setRecurring(e.target.value as RecurringType)
-                  }
+                  onChange={(e) => {
+                    setRecurring(e.target.value as RecurringType);
+                    setErrors((prev) => ({ ...prev, weeklyDays: undefined }));
+                  }}
                   className="w-full sm:w-40"
                 >
                   <option value="NONE">{t("task.repeat_none")}</option>
@@ -474,26 +550,34 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
           </div>
 
           {recurring === "WEEKLY" && (
-            <div className="flex items-center gap-2 mt-2">
-              <span className="text-sm font-medium text-gray-700 dark:text-gray-300 mr-2 shrink-0">
-                {t("task.repeat_days", "반복 요일:")}
-              </span>
-              <div className="flex flex-wrap gap-1.5">
-                {DAYS_OF_WEEK.map((day) => (
-                  <button
-                    key={day.value}
-                    type="button"
-                    onClick={() => handleDayToggle(day.value)}
-                    className={`h-8 w-8 rounded-full text-sm font-medium transition-colors ${
-                      weeklyDays.includes(day.value)
-                        ? "bg-primary text-primary-foreground"
-                        : "bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700"
-                    }`}
-                  >
-                    {day.label}
-                  </button>
-                ))}
+            <div className="flex flex-col gap-1.5 mt-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-sm font-medium text-gray-700 dark:text-gray-300 mr-2 shrink-0">
+                  {t("task.repeat_days", "반복 요일:")}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {DAYS_OF_WEEK.map((day) => (
+                    <button
+                      key={day.value}
+                      type="button"
+                      aria-pressed={weeklyDays.includes(day.value)}
+                      onClick={() => handleDayToggle(day.value)}
+                      className={`h-8 w-8 rounded-full text-sm font-medium transition-colors ${
+                        weeklyDays.includes(day.value)
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700"
+                      }`}
+                    >
+                      {day.label}
+                    </button>
+                  ))}
+                </div>
               </div>
+              {errors.weeklyDays && (
+                <span role="alert" className="text-xs text-red-500 font-medium">
+                  {errors.weeklyDays}
+                </span>
+              )}
             </div>
           )}
 
@@ -524,7 +608,11 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                     min={1}
                     max={31}
                     value={monthlyDay}
-                    onChange={(e) => setMonthlyDay(parseInt(e.target.value))}
+                    onChange={(e) =>
+                      setMonthlyDay(
+                        parseClampedInt(e.target.value, 1, 31, monthlyDay),
+                      )
+                    }
                     className="w-20 bg-white dark:bg-gray-800"
                   />
                   <span className="text-sm text-gray-600 dark:text-gray-400">
@@ -533,29 +621,34 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
-                  <Input
-                    type="number"
-                    min={1}
-                    max={5}
+                  <Select
                     value={monthlyNthWeek}
                     onChange={(e) =>
-                      setMonthlyNthWeek(parseInt(e.target.value))
+                      setMonthlyNthWeek(
+                        parseClampedInt(e.target.value, 1, 5, monthlyNthWeek),
+                      )
                     }
-                    className="w-16 bg-white dark:bg-gray-800"
-                  />
-                  <span className="text-sm text-gray-600 dark:text-gray-400">
-                    {t("common.nth_unit", "번째")}
-                  </span>
+                    className="w-24 bg-white dark:bg-gray-800"
+                  >
+                    <option value={1}>{t("task.nth_1", "첫째 주")}</option>
+                    <option value={2}>{t("task.nth_2", "둘째 주")}</option>
+                    <option value={3}>{t("task.nth_3", "셋째 주")}</option>
+                    <option value={4}>{t("task.nth_4", "넷째 주")}</option>
+                    <option value={5}>{t("task.nth_5", "마지막 주")}</option>
+                  </Select>
                   <Select
                     value={monthlyDayOfWeek}
                     onChange={(e) =>
-                      setMonthlyDayOfWeek(parseInt(e.target.value))
+                      setMonthlyDayOfWeek(
+                        parseClampedInt(e.target.value, 0, 6, monthlyDayOfWeek),
+                      )
                     }
                     className="w-24 bg-white dark:bg-gray-800"
                   >
                     {DAYS_OF_WEEK.map((day) => (
                       <option key={day.value} value={day.value}>
                         {day.label}
+                        {t("common.day_suffix", "요일")}
                       </option>
                     ))}
                   </Select>
@@ -565,7 +658,7 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
           )}
 
           {recurring === "YEARLY" && (
-            <div className="flex items-center gap-2 mt-2">
+            <div className="flex items-center gap-2 mt-2 flex-wrap">
               <span className="text-sm font-medium text-gray-700 dark:text-gray-300 mr-2 shrink-0">
                 {t("task.repeat_yearly_label", "매년:")}
               </span>
@@ -574,7 +667,11 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                 min={1}
                 max={12}
                 value={yearlyMonth}
-                onChange={(e) => setYearlyMonth(parseInt(e.target.value))}
+                onChange={(e) =>
+                  setYearlyMonth(
+                    parseClampedInt(e.target.value, 1, 12, yearlyMonth),
+                  )
+                }
                 className="w-20 bg-white dark:bg-gray-800"
               />
               <span className="text-sm text-gray-600 dark:text-gray-400">
@@ -585,7 +682,11 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                 min={1}
                 max={31}
                 value={yearlyDay}
-                onChange={(e) => setYearlyDay(parseInt(e.target.value))}
+                onChange={(e) =>
+                  setYearlyDay(
+                    parseClampedInt(e.target.value, 1, 31, yearlyDay),
+                  )
+                }
                 className="w-20 bg-white dark:bg-gray-800"
               />
               <span className="text-sm text-gray-600 dark:text-gray-400">
@@ -598,11 +699,15 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
             <div className="flex flex-col gap-3 mt-4 border-t border-gray-100 dark:border-gray-800 pt-4">
               <div className="flex bg-gray-50 dark:bg-gray-800 p-4 rounded-lg flex-col gap-4">
                 <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-                  <span className="text-sm font-medium text-gray-700 dark:text-gray-300 w-20 shrink-0">
+                  <label
+                    htmlFor={`${formId}-end-option`}
+                    className="text-sm font-medium text-gray-700 dark:text-gray-300 w-20 shrink-0"
+                  >
                     {t("task.end_condition_label", "종료 조건:")}
-                  </span>
+                  </label>
                   <div className="flex flex-wrap items-center gap-2">
                     <Select
+                      id={`${formId}-end-option`}
                       value={endOption}
                       onChange={(e) =>
                         setEndOption(e.target.value as RecurringEndOption)
@@ -634,9 +739,17 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                         <Input
                           type="number"
                           min={1}
+                          max={1000}
                           value={endOccurrences}
                           onChange={(e) =>
-                            setEndOccurrences(parseInt(e.target.value))
+                            setEndOccurrences(
+                              parseClampedInt(
+                                e.target.value,
+                                1,
+                                1000,
+                                endOccurrences,
+                              ),
+                            )
                           }
                           className="w-24 bg-white dark:bg-gray-900"
                         />
@@ -659,13 +772,13 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
                   <div className="flex items-center gap-2">
                     <input
                       type="checkbox"
-                      id="slackEnabledEdit"
+                      id={`${formId}-slack-enabled`}
                       checked={slackEnabled}
                       onChange={(e) => setSlackEnabled(e.target.checked)}
                       className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary dark:border-gray-700 dark:bg-gray-800"
                     />
                     <label
-                      htmlFor="slackEnabledEdit"
+                      htmlFor={`${formId}-slack-enabled`}
                       className="text-sm font-semibold text-gray-700 dark:text-gray-200 cursor-pointer"
                     >
                       {t("task.slack_notification", "슬랙 알림 받기")}
@@ -675,10 +788,14 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
 
                 {slackEnabled && (
                   <div className="flex items-center gap-2 animate-in fade-in slide-in-from-left-2 duration-200">
-                    <span className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                    <label
+                      htmlFor={`${formId}-slack-time`}
+                      className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider"
+                    >
                       {t("task.notification_time", "알림 시간:")}
-                    </span>
+                    </label>
                     <Input
+                      id={`${formId}-slack-time`}
                       type="time"
                       value={slackTime}
                       onChange={(e) => setSlackTime(e.target.value)}
@@ -689,26 +806,38 @@ export function TodoEditModal({ todo, onClose }: TodoEditModalProps) {
               </div>
             </div>
           </div>
-        </form>
 
-        <div className="p-4 border-t border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/50 flex justify-end gap-3">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={onClose}
-            className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-100"
-          >
-            {t("common.cancel")}
-          </Button>
-          <Button
-            type="button"
-            onClick={handleSubmit}
-            disabled={updateTodo.isPending}
-          >
-            {updateTodo.isPending ? t("common.saving") : t("common.save")}
-          </Button>
-        </div>
-      </div>
-    </div>
+          {/* Footer actions associated directly with the form */}
+          <div className="pt-4 border-t border-gray-100 dark:border-gray-800 flex justify-end gap-3">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onClose}
+              className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-100"
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button type="submit" form={formId} disabled={updateTodo.isPending}>
+              {updateTodo.isPending ? t("common.saving") : t("common.save")}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Replace window.confirm with accessible @zebra/core ConfirmModal */}
+      <ConfirmModal
+        isOpen={deleteAttachmentId !== null}
+        title={t("task.delete_attachment_title", "첨부파일 삭제")}
+        message={t(
+          "task.delete_attachment_msg",
+          "이 첨부파일을 삭제하시겠습니까?",
+        )}
+        variant="danger"
+        confirmLabel={t("common.delete", "삭제")}
+        cancelLabel={t("common.cancel", "취소")}
+        onConfirm={handleConfirmDeleteAttachment}
+        onCancel={() => setDeleteAttachmentId(null)}
+      />
+    </>
   );
 }

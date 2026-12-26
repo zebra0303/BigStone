@@ -3,14 +3,25 @@ import db from "../db/database";
 import { formatInTimeZone } from "date-fns-tz";
 import { sendSlackNotification } from "../utils/slack";
 
-function getSystemTimezone(): string {
+interface NotificationTaskRow {
+  groupId: string;
+  title: string;
+  description: string | null;
+  priority: string | null;
+  dueDate: string;
+  todoId: string;
+}
+
+const SLACK_CONCURRENCY = 5;
+
+function getSystemSetting(key: string, fallback: string): string {
   try {
     const row = db
-      .prepare("SELECT value FROM system_settings WHERE key = 'timezone'")
-      .get() as { value: string } | undefined;
-    return row?.value || "Asia/Seoul";
+      .prepare("SELECT value FROM system_settings WHERE key = ?")
+      .get(key) as { value: string } | undefined;
+    return row?.value || fallback;
   } catch {
-    return "Asia/Seoul";
+    return fallback;
   }
 }
 
@@ -22,6 +33,51 @@ function escapeSlackText(value: string): string {
     .replace(/>/g, "&gt;");
 }
 
+/** Format localized Slack notification payload according to system language setting. */
+function formatNotificationPayload(
+  item: NotificationTaskRow,
+  language: string,
+): { message: string; blocks: unknown[] } {
+  const isEnglish = language.startsWith("en");
+  const priorityEmoji =
+    item.priority === "HIGH" ? "🔴" : item.priority === "MEDIUM" ? "🟡" : "🟢";
+  const priorityText = isEnglish
+    ? item.priority === "HIGH"
+      ? "High"
+      : item.priority === "MEDIUM"
+        ? "Medium"
+        : "Low"
+    : item.priority === "HIGH"
+      ? "높음"
+      : item.priority === "MEDIUM"
+        ? "보통"
+        : "낮음";
+
+  const message = isEnglish
+    ? "[BigStone Reminder] You have a task due today!"
+    : "[BigStone 알림] 오늘 할 일이 있습니다!";
+  const titleLabel = isEnglish ? "Title" : "제목";
+  const priorityLabel = isEnglish ? "Priority" : "우선순위";
+  const descLabel = isEnglish ? "Description" : "설명";
+
+  const safeTitle = escapeSlackText(String(item.title ?? ""));
+  const safeDesc = item.description
+    ? `\n*${descLabel}:* ${escapeSlackText(String(item.description))}`
+    : "";
+
+  const blocks = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*${message}*\n*${titleLabel}:* ${safeTitle}\n*${priorityLabel}:* ${priorityEmoji} ${priorityText}${safeDesc}`,
+      },
+    },
+  ];
+
+  return { message, blocks };
+}
+
 /**
  * Starts the notification scheduler and returns its handle for graceful shutdown.
  */
@@ -29,10 +85,16 @@ export function startNotificationService(): ScheduledTask {
   // Track notifications sent per day to avoid duplicate bursts within the same minute
   const sentToday = new Set<string>();
   let lastCheckedDay = "";
+  // Overlap guard prevents concurrent cron ticks when Slack webhook calls are slow
+  let isRunning = false;
 
   const task = cron.schedule("* * * * *", async () => {
+    if (isRunning) return;
+    isRunning = true;
+
     try {
-      const timezone = getSystemTimezone();
+      const timezone = getSystemSetting("timezone", "Asia/Seoul");
+      const language = getSystemSetting("language", "ko");
       const now = new Date();
       let currentTime: string;
       let todayStr: string;
@@ -68,46 +130,35 @@ export function startNotificationService(): ScheduledTask {
 
       const tasksToNotify = db
         .prepare(query)
-        .all(currentTime, todayStr) as any[];
+        .all(currentTime, todayStr) as NotificationTaskRow[];
+
+      const pendingItems = tasksToNotify.filter(
+        (item) => !sentToday.has(`${item.todoId}:${todayStr}:${currentTime}`),
+      );
 
       let sentCount = 0;
-      for (const item of tasksToNotify) {
-        const dedupKey = `${item.todoId}:${todayStr}:${currentTime}`;
-        if (sentToday.has(dedupKey)) continue;
-
-        const priorityEmoji =
-          item.priority === "HIGH"
-            ? "🔴"
-            : item.priority === "MEDIUM"
-              ? "🟡"
-              : "🟢";
-        const priorityText =
-          item.priority === "HIGH"
-            ? "높음"
-            : item.priority === "MEDIUM"
-              ? "보통"
-              : "낮음";
-
-        const message = `[BigStone 알림] 오늘 할 일이 있습니다!`;
-        const safeTitle = escapeSlackText(String(item.title ?? ""));
-        const safeDesc = item.description
-          ? `\n*설명:* ${escapeSlackText(String(item.description))}`
-          : "";
-
-        const blocks = [
-          {
-            type: "section",
-            text: {
-              type: "mrkdwn",
-              text: `*${message}*\n*제목:* ${safeTitle}\n*우선순위:* ${priorityEmoji} ${priorityText}${safeDesc}`,
-            },
-          },
-        ];
-
-        const ok = await sendSlackNotification(message, blocks);
-        if (ok) {
-          sentToday.add(dedupKey);
-          sentCount++;
+      // Send in bounded concurrent batches using Promise.allSettled so one slow webhook never blocks the rest
+      for (let i = 0; i < pendingItems.length; i += SLACK_CONCURRENCY) {
+        const batch = pendingItems.slice(i, i + SLACK_CONCURRENCY);
+        const results = await Promise.allSettled(
+          batch.map(async (item) => {
+            const dedupKey = `${item.todoId}:${todayStr}:${currentTime}`;
+            const { message, blocks } = formatNotificationPayload(
+              item,
+              language,
+            );
+            const ok = await sendSlackNotification(message, blocks);
+            if (ok) {
+              sentToday.add(dedupKey);
+              return true;
+            }
+            return false;
+          }),
+        );
+        for (const result of results) {
+          if (result.status === "fulfilled" && result.value) {
+            sentCount++;
+          }
         }
       }
 
@@ -118,6 +169,8 @@ export function startNotificationService(): ScheduledTask {
       }
     } catch (error) {
       console.error("[Notification Error]", error);
+    } finally {
+      isRunning = false;
     }
   });
 

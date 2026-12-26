@@ -6,7 +6,26 @@ import {
   startOfDay,
   subDays,
 } from "date-fns";
-import type { RecurringConfig } from "@/entities/todo/model/types";
+// Generic recurrence rule interface owned by shared/lib to avoid upward FSD imports into entities
+export type RecurringRuleType =
+  "NONE" | "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY";
+
+export type RecurringRuleEndOption = "NONE" | "DATE" | "OCCURRENCES";
+
+export interface RecurringRule {
+  type: RecurringRuleType;
+  weeklyDays?: number[];
+  monthlyDay?: number;
+  monthlyNthWeek?: number;
+  monthlyDayOfWeek?: number;
+  yearlyMonth?: number;
+  yearlyDay?: number;
+  startDate?: string;
+  endOption?: RecurringRuleEndOption;
+  endDate?: string;
+  endOccurrences?: number;
+  occurrenceCount?: number;
+}
 
 export function safeParseDate(input: Date | string): Date {
   if (input instanceof Date) return startOfDay(input);
@@ -71,7 +90,7 @@ function getNthDayOfMonth(
 
 export function getNextValidDueDate(
   baseDateInput: Date | string,
-  recurring: RecurringConfig,
+  recurring: RecurringRule,
 ): Date {
   const baseDate = startOfDay(safeParseDate(baseDateInput));
   // Preserve past dates for non-recurring tasks
@@ -170,7 +189,7 @@ export function getNextValidDueDate(
 
 export function getNextOccurrence(
   baseDateInput: Date | string,
-  recurring: RecurringConfig,
+  recurring: RecurringRule,
   ignoreToday: boolean = false,
 ): Date | null {
   if (recurring.type === "NONE") return null;

@@ -1,23 +1,15 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { todoApi, useTodoStore, type Todo } from "@/entities/todo";
-import { useEffect } from "react";
-import { tryRefreshToken } from "@/shared/lib/errors";
+import { todoApi, type Todo } from "@/entities/todo";
+import { tryRefreshToken } from "@/shared/lib";
 
 export const TODO_QUERY_KEY = ["todos"];
+
+// Removed redundant Zustand localStorage sync effect; TanStack Query PersistQueryClientProvider owns offline caching
 export function useTodos() {
-  const query = useQuery({
+  return useQuery({
     queryKey: TODO_QUERY_KEY,
     queryFn: todoApi.getAll,
   });
-
-  // Sync Query Data to Zustand Store if needed for global access (optional but good for hybrid approach)
-  useEffect(() => {
-    if (query.data) {
-      useTodoStore.setState({ todos: query.data });
-    }
-  }, [query.data]);
-
-  return query;
 }
 
 export function useCreateTodo() {

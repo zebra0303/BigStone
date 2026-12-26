@@ -4,8 +4,9 @@ export default {
   content: [
     "./index.html",
     "./src/**/*.{js,ts,jsx,tsx}",
-    "../node_modules/@zebra/core/dist/client/*.js",
-    "../node_modules/@zebra/core/dist/client/**/*.{js,ts,jsx,tsx}",
+    // Scan both workspace-hoisted and local @zebra/core bundles for utility classes
+    "../node_modules/@zebra/core/dist/**/*.{js,cjs,mjs}",
+    "./node_modules/@zebra/core/dist/**/*.{js,cjs,mjs}",
   ],
   theme: {
     extend: {

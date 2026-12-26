@@ -33,15 +33,18 @@ export function PageHeader({
           className="shrink-0 flex items-center gap-1 -ml-2 text-gray-500 hover:!text-primary transition-colors font-bold"
         >
           <ChevronLeft className="h-5 w-5" aria-hidden="true" />
-          {backLabel ?? t("common.today", "Home")}
+          {/* Use localized back_to_home label instead of common.today */}
+          {backLabel ?? t("admin.back_to_home", "홈으로 돌아가기")}
         </Button>
 
         <div className="h-8 w-px bg-gray-200 dark:bg-gray-800 hidden sm:block" />
 
         <div className="flex items-center gap-3">
+          {/* Decorative mascot image marked alt="" for screen readers */}
           <img
             src="/bigxi.png"
-            alt="BigXi"
+            alt=""
+            aria-hidden="true"
             className="w-8 h-8 object-contain drop-shadow-sm"
           />
           <div>

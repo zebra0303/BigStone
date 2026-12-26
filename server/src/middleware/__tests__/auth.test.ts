@@ -1,18 +1,38 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  type Mock,
+} from "vitest";
 import type { Request, Response } from "express";
 import jwt from "jsonwebtoken";
 
-// Mock the db module to avoid SQLite dependency in tests
+let mockTokenVersion: string | null = "1";
+
+// Mock the db module to avoid SQLite dependency in unit tests
 vi.mock("../../db/database", () => ({
   default: {
-    prepare: () => ({ get: () => null, all: () => [], run: () => ({}) }),
+    prepare: () => ({
+      get: () =>
+        mockTokenVersion !== null ? { value: mockTokenVersion } : undefined,
+      all: () => [],
+      run: () => ({}),
+    }),
     exec: () => {},
     pragma: () => {},
   },
 }));
 
 // Import after mocking
-import { requireAdmin, JWT_SECRET } from "../auth";
+import {
+  requireAdmin,
+  isAdminRequest,
+  isCookieSecure,
+  JWT_SECRET,
+} from "../auth";
 
 // Helper to create mock Express objects
 function createMockReqRes(
@@ -53,8 +73,16 @@ function createMockReqRes(
 }
 
 describe("requireAdmin middleware", () => {
+  const originalEnv = { ...process.env };
+
   beforeEach(() => {
     vi.clearAllMocks();
+    mockTokenVersion = "1";
+    process.env = { ...originalEnv };
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
   });
 
   it("should reject request without authorization header", () => {
@@ -81,29 +109,53 @@ describe("requireAdmin middleware", () => {
   });
 
   it("should reject expired token", () => {
-    const expiredToken = jwt.sign({ role: "admin" }, JWT_SECRET, {
+    const expiredToken = jwt.sign({ role: "admin", ver: 1 }, JWT_SECRET, {
       expiresIn: "0s",
     });
     const { req, res, next } = createMockReqRes(`Bearer ${expiredToken}`);
 
-    // Small delay to ensure expiry
     requireAdmin(req, res, next);
     expect(res.statusCode).toBe(401);
     expect(next).not.toHaveBeenCalled();
   });
 
-  it("should accept valid token and call next()", () => {
-    const validToken = jwt.sign({ role: "admin" }, JWT_SECRET, {
+  it("should accept valid versioned token and call next()", () => {
+    const validToken = jwt.sign({ role: "admin", ver: 1 }, JWT_SECRET, {
       expiresIn: "1h",
     });
     const { req, res, next } = createMockReqRes(`Bearer ${validToken}`);
     requireAdmin(req, res, next);
     expect(next).toHaveBeenCalledTimes(1);
-    expect(res.statusCode).toBe(200); // unchanged
+    expect(res.statusCode).toBe(200);
+  });
+
+  it("should reject legacy unversioned token missing ver claim", () => {
+    const legacyToken = jwt.sign({ role: "admin" }, JWT_SECRET, {
+      expiresIn: "1h",
+    });
+    const { req, res, next } = createMockReqRes(`Bearer ${legacyToken}`);
+    requireAdmin(req, res, next);
+    expect(res.statusCode).toBe(401);
+    expect(res.body.error).toContain("revoked");
+    expect(next).not.toHaveBeenCalled();
+    expect(isAdminRequest(req)).toBe(false);
+  });
+
+  it("should reject token with mismatched token version", () => {
+    mockTokenVersion = "2";
+    const staleToken = jwt.sign({ role: "admin", ver: 1 }, JWT_SECRET, {
+      expiresIn: "1h",
+    });
+    const { req, res, next } = createMockReqRes(`Bearer ${staleToken}`);
+    requireAdmin(req, res, next);
+    expect(res.statusCode).toBe(401);
+    expect(res.body.error).toContain("revoked");
+    expect(next).not.toHaveBeenCalled();
+    expect(isAdminRequest(req)).toBe(false);
   });
 
   it("should reject token signed with wrong secret", () => {
-    const wrongToken = jwt.sign({ role: "admin" }, "wrong_secret_key", {
+    const wrongToken = jwt.sign({ role: "admin", ver: 1 }, "wrong_secret_key", {
       expiresIn: "1h",
     });
     const { req, res, next } = createMockReqRes(`Bearer ${wrongToken}`);
@@ -113,7 +165,7 @@ describe("requireAdmin middleware", () => {
   });
 
   it("should accept valid cookie token and renew the admin_token cookie", () => {
-    const validToken = jwt.sign({ role: "admin" }, JWT_SECRET, {
+    const validToken = jwt.sign({ role: "admin", ver: 1 }, JWT_SECRET, {
       expiresIn: "1h",
     });
     const { req, res, next } = createMockReqRes(undefined, {
@@ -121,6 +173,7 @@ describe("requireAdmin middleware", () => {
     });
     requireAdmin(req, res, next);
     expect(next).toHaveBeenCalledTimes(1);
+    expect(isAdminRequest(req)).toBe(true);
     expect(res.cookie).toHaveBeenCalledWith(
       "admin_token",
       expect.any(String),
@@ -133,12 +186,28 @@ describe("requireAdmin middleware", () => {
   });
 
   it("should reject valid JWT that does not carry role=admin", () => {
-    const guestToken = jwt.sign({ role: "guest" }, JWT_SECRET, {
+    const guestToken = jwt.sign({ role: "guest", ver: 1 }, JWT_SECRET, {
       expiresIn: "1h",
     });
     const { req, res, next } = createMockReqRes(`Bearer ${guestToken}`);
     requireAdmin(req, res, next);
     expect(res.statusCode).toBe(401);
     expect(next).not.toHaveBeenCalled();
+  });
+
+  it("should derive cookie Secure flag from NODE_ENV and COOKIE_SECURE", () => {
+    delete process.env.COOKIE_SECURE;
+    process.env.NODE_ENV = "production";
+    expect(isCookieSecure()).toBe(true);
+
+    process.env.COOKIE_SECURE = "false";
+    expect(isCookieSecure()).toBe(false);
+
+    process.env.NODE_ENV = "development";
+    process.env.COOKIE_SECURE = "true";
+    expect(isCookieSecure()).toBe(true);
+
+    delete process.env.COOKIE_SECURE;
+    expect(isCookieSecure()).toBe(false);
   });
 });

@@ -1,57 +1,25 @@
 import type { Request } from "express";
 import type { CorsOptionsDelegate } from "cors";
-import { AppError } from "@zebra/core/server";
+import {
+  createCorsDelegate as coreCreateCorsDelegate,
+  isCorsOriginAllowed,
+  parseAllowedOrigins,
+  type CorsDelegateOptions,
+} from "@zebra/core/server";
+
+// Re-export shared CORS utilities from @zebra/core/server for single source of truth
+export { isCorsOriginAllowed, parseAllowedOrigins };
 
 /**
- * Determine whether an incoming Origin header matches the request's own host
- * (same-origin browser requests behind a reverse proxy) or is explicitly listed
- * in the allowedOrigins allowlist.
- */
-export function isCorsOriginAllowed(
-  origin: string | undefined,
-  requestHostHeader: string | undefined,
-  allowedOrigins: string[],
-): boolean {
-  if (!origin) return true;
-  if (allowedOrigins.includes("*") || allowedOrigins.includes(origin)) {
-    return true;
-  }
-
-  if (!requestHostHeader) return false;
-
-  try {
-    const parsedOrigin = new URL(origin);
-    if (
-      parsedOrigin.protocol !== "http:" &&
-      parsedOrigin.protocol !== "https:"
-    ) {
-      return false;
-    }
-    const requestHost = requestHostHeader.split(",")[0]?.trim().toLowerCase();
-    return Boolean(
-      requestHost && parsedOrigin.host.toLowerCase() === requestHost,
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Create a per-request CORS options delegate that allows same-origin requests
- * automatically while keeping cross-origin requests strictly allowlisted.
+ * Create a per-request CORS options delegate backed by @zebra/core/server.
+ * Honors forwarded host/protocol headers only when `trustProxy` is enabled.
  */
 export function createCorsDelegate(
-  allowedOrigins: string[],
+  allowedOrigins: readonly string[],
+  options: CorsDelegateOptions = {},
 ): CorsOptionsDelegate<Request> {
-  return (req, callback) => {
-    const origin = req.header("Origin");
-    const requestHost = req.header("X-Forwarded-Host") || req.header("Host");
-
-    if (isCorsOriginAllowed(origin, requestHost, allowedOrigins)) {
-      return callback(null, { origin: true, credentials: true });
-    }
-
-    console.warn(`CORS blocked request from origin: ${origin}`);
-    return callback(new AppError("Not allowed by CORS", 403, "CORS_FORBIDDEN"));
-  };
+  return coreCreateCorsDelegate(
+    allowedOrigins,
+    options,
+  ) as CorsOptionsDelegate<Request>;
 }

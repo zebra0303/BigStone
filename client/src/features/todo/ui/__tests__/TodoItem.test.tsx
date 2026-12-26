@@ -62,4 +62,23 @@ describe("TodoItem Expanded View", () => {
     expect(expandedBlocks.length).toBe(1);
     expect(expandedBlocks[0]).not.toHaveClass("truncate");
   });
+
+  it("announces task.mark_complete aria-label on virtual task toggle button", () => {
+    const virtualTodo = {
+      ...mockTodo,
+      id: "virtual-1-0",
+      isVirtual: true,
+      recurring: { type: "DAILY" as const },
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TodoItem todo={virtualTodo} />
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "task.mark_complete" }),
+    ).toBeInTheDocument();
+  });
 });

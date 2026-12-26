@@ -5,7 +5,7 @@ import LanguageDetector from "i18next-browser-languagedetector";
 import ko from "../locales/ko.json";
 import en from "../locales/en.json";
 
-i18n
+void i18n
   .use(LanguageDetector)
   .use(initReactI18next)
   .init({
@@ -23,17 +23,12 @@ i18n
     },
   });
 
-// Function to sync with server setting
-export const syncLanguageWithServer = async () => {
-  try {
-    const res = await fetch("/api/settings/config");
-    const config = await res.json();
-    if (config.language && i18n.language !== config.language) {
-      i18n.changeLanguage(config.language);
-    }
-  } catch (e) {
-    console.error("Failed to sync language with server", e);
-  }
-};
+// Keep <html lang> synchronized with the active i18n language for screen readers and accessibility
+if (typeof document !== "undefined") {
+  document.documentElement.lang = i18n.language || "ko";
+  i18n.on("languageChanged", (lng) => {
+    document.documentElement.lang = lng || "ko";
+  });
+}
 
 export default i18n;

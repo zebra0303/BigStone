@@ -6,7 +6,7 @@ import {
   TodoList,
   useProjectedTodos,
 } from "@/features/todo";
-import { Button } from "@zebra/core/client";
+import { Button, Skeleton } from "@zebra/core/client";
 import {
   format,
   addDays,
@@ -42,7 +42,7 @@ export function HomePage() {
     setViewMode(mode);
     localStorage.setItem("bigstone-view-mode", mode);
   };
-  const { data: todos = [] } = useTodos();
+  const { data: todos = [], isLoading, isError, refetch } = useTodos();
 
   const baseDate = useMemo(() => {
     const [y, m, d] = baseDateStr.split("-").map(Number);
@@ -77,12 +77,7 @@ export function HomePage() {
 
   // Pinned tasks: show at top of every day from dueDate until completedAt date
   const pinnedTodos = useMemo(() => {
-    return todos.filter((todo) => {
-      if (!todo.isPinned) return false;
-      // Not completed → show on all dates from dueDate onward
-      // Completed → show only up to completedAt date (inclusive)
-      return true;
-    });
+    return todos.filter((todo) => Boolean(todo.isPinned));
   }, [todos]);
 
   const getTodosForDate = (date: Date) => {
@@ -184,9 +179,11 @@ export function HomePage() {
     <div className="mx-auto max-w-4xl p-4 md:p-8 space-y-8">
       <header className="mb-6 flex flex-col md:flex-row md:items-end justify-between gap-6">
         <div className="flex items-center gap-4">
+          {/* Decorative mascot image marked alt="" for WCAG 2.1 */}
           <img
             src="/bigxi.png"
-            alt="BigXi"
+            alt=""
+            aria-hidden="true"
             title={t("common.bigxi_title")}
             className="w-14 h-14 object-contain drop-shadow-sm shrink-0"
           />
@@ -208,23 +205,33 @@ export function HomePage() {
                 to="/search"
                 className="flex items-center gap-1.5 text-xs font-bold text-gray-500 dark:text-gray-400 hover:!text-primary transition-colors uppercase tracking-wider"
               >
-                <SearchIcon className="w-3.5 h-3.5" />{" "}
+                <SearchIcon className="w-3.5 h-3.5" aria-hidden="true" />{" "}
                 <span>{t("common.search")}</span>
               </Link>
-              <span className="text-gray-300 dark:text-gray-600">|</span>
+              <span
+                className="text-gray-300 dark:text-gray-600"
+                aria-hidden="true"
+              >
+                |
+              </span>
               <Link
                 to="/retrospective"
                 className="flex items-center gap-1.5 text-xs font-bold text-gray-500 dark:text-gray-400 hover:!text-primary transition-colors uppercase tracking-wider"
               >
-                <BookOpen className="w-3.5 h-3.5" />{" "}
+                <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />{" "}
                 <span>{t("retro.title", "톺아보기")}</span>
               </Link>
-              <span className="text-gray-300 dark:text-gray-600">|</span>
+              <span
+                className="text-gray-300 dark:text-gray-600"
+                aria-hidden="true"
+              >
+                |
+              </span>
               <Link
                 to="/admin"
                 className="flex items-center gap-1.5 text-xs font-bold text-gray-500 dark:text-gray-400 hover:!text-primary transition-colors uppercase tracking-wider"
               >
-                <SettingsIcon className="w-3.5 h-3.5" />{" "}
+                <SettingsIcon className="w-3.5 h-3.5" aria-hidden="true" />{" "}
                 <span>{t("admin.title")}</span>
               </Link>
             </nav>
@@ -234,7 +241,7 @@ export function HomePage() {
         <div className="flex flex-col items-end gap-3 shrink-0">
           <div
             role="group"
-            aria-label={t("home.view_mode", "View mode")}
+            aria-label={t("home.view_mode", "보기 모드")}
             className="flex items-center gap-1 bg-gray-100 dark:bg-gray-800/50 p-0.5 rounded-lg border dark:border-gray-700"
           >
             {(
@@ -276,7 +283,7 @@ export function HomePage() {
               variant="outline"
               size="xs"
               onClick={handlePrev}
-              aria-label={t("common.prev", "Previous period")}
+              aria-label={t("common.prev", "이전 기간")}
               className="dark:bg-gray-800 dark:border-gray-700 shrink-0 w-7 h-7 p-0"
             >
               <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -290,7 +297,7 @@ export function HomePage() {
                   if (e.target.value) setBaseDateStr(e.target.value);
                 }}
                 className="bg-transparent border-none text-gray-700 dark:text-gray-200 font-medium text-xs focus:outline-none focus:ring-0 cursor-pointer [color-scheme:light] dark:[color-scheme:dark] w-[95px]"
-                aria-label="Select Date"
+                aria-label={t("task.select_date", "날짜 선택")}
               />
             </div>
 
@@ -298,7 +305,7 @@ export function HomePage() {
               variant="outline"
               size="xs"
               onClick={handleNext}
-              aria-label={t("common.next", "Next period")}
+              aria-label={t("common.next", "다음 기간")}
               className="dark:bg-gray-800 dark:border-gray-700 shrink-0 w-7 h-7 p-0"
             >
               <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -323,67 +330,86 @@ export function HomePage() {
         />
       )}
 
-      <div className="grid gap-6 grid-cols-1">
-        {displayDates.map((date) => {
-          const isToday =
-            format(date, "yyyy-MM-dd") === format(new Date(), "yyyy-MM-dd");
-          const dayTodos = getTodosForDate(date);
+      {/* Semantic <main> landmark with loading & error/retry states */}
+      <main className="grid gap-6 grid-cols-1">
+        {isError ? (
+          <div
+            role="alert"
+            className="flex flex-col items-center justify-center gap-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50/50 dark:bg-red-950/20 p-8 text-center"
+          >
+            <p className="text-sm font-medium text-red-600 dark:text-red-400">
+              {t("common.load_error", "데이터를 불러오지 못했습니다.")}
+            </p>
+            <Button variant="outline" size="sm" onClick={() => void refetch()}>
+              {t("common.retry", "다시 시도")}
+            </Button>
+          </div>
+        ) : isLoading ? (
+          <div className="space-y-4" aria-busy="true">
+            <Skeleton className="h-44 w-full rounded-xl" />
+          </div>
+        ) : (
+          displayDates.map((date) => {
+            const isToday =
+              format(date, "yyyy-MM-dd") === format(new Date(), "yyyy-MM-dd");
+            const dayTodos = getTodosForDate(date);
 
-          return (
-            <section
-              key={date.getTime()}
-              className={`flex flex-col bg-white dark:bg-gray-800 rounded-xl border ${isToday ? "border-blue-200 dark:border-blue-900 shadow-sm ring-1 ring-blue-100 dark:ring-blue-900" : "border-gray-100 dark:border-gray-700"} p-4 md:p-5 h-full`}
-            >
-              <div className="mb-4 flex items-center justify-between border-b border-gray-100 dark:border-gray-700 pb-3">
-                <div className="flex items-center gap-2">
-                  <h2
-                    className="text-lg font-bold flex items-center gap-2 text-gray-800 dark:text-gray-100"
-                    style={isToday ? { color: "hsl(var(--primary))" } : {}}
-                  >
-                    {format(date, t("home.date_format", "MMM d'일'"), {
-                      locale: getDateLocale(),
-                    })}{" "}
-                    ({format(date, "EEE", { locale: getDateLocale() })})
-                  </h2>
-                  <span className="bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-bold py-0.5 px-2 rounded-full">
-                    {dayTodos.length}
-                  </span>
-                  {isToday && viewMode === "1DAY" && (
-                    <span
-                      className="text-xs font-semibold px-2 py-0.5 rounded-full shadow-sm"
-                      style={{
-                        backgroundColor: "hsl(var(--primary))",
-                        color: "hsl(var(--primary-foreground))",
-                      }}
+            return (
+              <section
+                key={date.getTime()}
+                className={`flex flex-col bg-white dark:bg-gray-800 rounded-xl border ${isToday ? "border-blue-200 dark:border-blue-900 shadow-sm ring-1 ring-blue-100 dark:ring-blue-900" : "border-gray-100 dark:border-gray-700"} p-4 md:p-5 h-full`}
+              >
+                <div className="mb-4 flex items-center justify-between border-b border-gray-100 dark:border-gray-700 pb-3">
+                  <div className="flex items-center gap-2">
+                    <h2
+                      className="text-lg font-bold flex items-center gap-2 text-gray-800 dark:text-gray-100"
+                      style={isToday ? { color: "hsl(var(--primary))" } : {}}
                     >
-                      {t("common.today")}
+                      {format(date, t("home.date_format", "M월 d일"), {
+                        locale: getDateLocale(),
+                      })}{" "}
+                      ({format(date, "EEE", { locale: getDateLocale() })})
+                    </h2>
+                    <span className="bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-bold py-0.5 px-2 rounded-full">
+                      {dayTodos.length}
                     </span>
-                  )}
+                    {isToday && viewMode === "1DAY" && (
+                      <span
+                        className="text-xs font-semibold px-2 py-0.5 rounded-full shadow-sm"
+                        style={{
+                          backgroundColor: "hsl(var(--primary))",
+                          color: "hsl(var(--primary-foreground))",
+                        }}
+                      >
+                        {t("common.today")}
+                      </span>
+                    )}
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setCreatingDate(format(date, "yyyy-MM-dd"))}
+                    className="text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100 hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-1 h-8 px-2"
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    <span className="text-xs">
+                      {t("home.add_task_btn", "할 일 추가")}
+                    </span>
+                  </Button>
                 </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setCreatingDate(format(date, "yyyy-MM-dd"))}
-                  className="text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100 hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-1 h-8 px-2"
-                >
-                  <Plus className="h-4 w-4" />
-                  <span className="text-xs">
-                    {t("home.add_task_btn", "할 일 추가")}
-                  </span>
-                </Button>
-              </div>
-              <div className="flex-1">
-                <TodoList
-                  todos={dayTodos}
-                  emptyMessage={
-                    isToday ? t("home.no_tasks_today") : t("home.no_tasks")
-                  }
-                />
-              </div>
-            </section>
-          );
-        })}
-      </div>
+                <div className="flex-1">
+                  <TodoList
+                    todos={dayTodos}
+                    emptyMessage={
+                      isToday ? t("home.no_tasks_today") : t("home.no_tasks")
+                    }
+                  />
+                </div>
+              </section>
+            );
+          })
+        )}
+      </main>
       <Footer />
     </div>
   );

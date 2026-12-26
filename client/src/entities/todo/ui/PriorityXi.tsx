@@ -48,11 +48,12 @@ export function PriorityXi({
         className,
       )}
     >
-      {/* Zoomed in face of BigXi */}
+      {/* Decorative mascot icon inside priority badge */}
       <img
         src="/bigxi.png"
         className="h-full w-full object-cover scale-[2] translate-y-[10%]"
-        alt="BigXi"
+        alt=""
+        aria-hidden="true"
       />
 
       {/* Bowtie Overlay */}

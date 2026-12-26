@@ -6,13 +6,17 @@ import { createSyncStoragePersister } from "@tanstack/query-sync-storage-persist
 import { ErrorBoundary, ToastContainer } from "@zebra/core/client";
 import { appRouter } from "./routers/appRouter";
 import i18n from "@/shared/config/i18n";
-import { applyThemeSettings } from "@/shared/lib/theme";
-import { AUTH_UNAUTHORIZED_EVENT } from "@/shared/lib/errors";
+import { AUTH_UNAUTHORIZED_EVENT, applyThemeSettings } from "@/shared/lib";
 import { useToast } from "@/shared/ui";
 
+// Isolate toast subscription so toast changes do not re-render the entire App tree
+function GlobalToastContainer() {
+  const toasts = useToast((s) => s.toasts);
+  const removeToast = useToast((s) => s.removeToast);
+  return <ToastContainer toasts={toasts} removeToast={removeToast} />;
+}
+
 function App() {
-  // Mount ToastContainer once at the app root so any page/feature can dispatch toasts via useToast
-  const { toasts, removeToast } = useToast();
   const queryClient = useMemo(
     () =>
       new QueryClient({
@@ -56,9 +60,11 @@ function App() {
       primary_color: localStorage.getItem("primary_color") || undefined,
       font_family: localStorage.getItem("font_family") || undefined,
     });
+    document.documentElement.lang = i18n.language || "ko";
 
     // 2. Single consolidated fetch for public UI config (language + theme + font)
-    fetch("/api/settings/config", { signal: controller.signal })
+    const apiBase = import.meta.env.VITE_API_URL || "/api";
+    fetch(`${apiBase}/settings/config`, { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!data) return;
@@ -84,7 +90,7 @@ function App() {
         persistOptions={{ persister }}
       >
         <RouterProvider router={appRouter} />
-        <ToastContainer toasts={toasts} removeToast={removeToast} />
+        <GlobalToastContainer />
       </PersistQueryClientProvider>
     </ErrorBoundary>
   );

@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { Todo } from "@/entities/todo/model/types";
+import type { Todo } from "@/entities/todo";
 import {
   useUpdateTodoStatus,
   useDeleteTodo,
   useCompleteVirtualTodo,
   useCopyToToday,
-} from "@/features/todo/model/hooks";
+} from "../model/hooks";
 import { Badge, Button, ConfirmModal } from "@zebra/core/client";
 import { format } from "date-fns";
 import {
@@ -20,10 +20,15 @@ import {
   Clock,
   CheckCircle2,
 } from "lucide-react";
-import { safeParseDate, getDateLocale, cn } from "@/shared/lib";
+import {
+  safeParseDate,
+  getDateLocale,
+  getErrorMessage,
+  cn,
+  LinkifiedText,
+} from "@/shared/lib";
 
 import { TodoEditModal } from "./TodoEditModal";
-import { LinkifiedText } from "@/shared/lib";
 import { useToast } from "@/shared/ui";
 
 interface TodoItemProps {
@@ -45,11 +50,12 @@ export function TodoItem({ todo }: TodoItemProps) {
 
   const isDone = todo.status === "DONE";
   const isInProgress = todo.status === "IN_PROGRESS";
+  const parsedDueDate = safeParseDate(todo.dueDate);
   const todayStr = format(new Date(), "yyyy-MM-dd");
-  const isToday = format(new Date(todo.dueDate), "yyyy-MM-dd") === todayStr;
+  // Use safeParseDate to prevent UTC-west off-by-one shifts on YYYY-MM-DD strings
+  const isToday = format(parsedDueDate, "yyyy-MM-dd") === todayStr;
   const isOverdue =
-    !isDone &&
-    safeParseDate(todo.dueDate) < new Date(new Date().setHours(0, 0, 0, 0));
+    !isDone && parsedDueDate < new Date(new Date().setHours(0, 0, 0, 0));
 
   // Left border color by priority
   const effectivePriority =
@@ -62,12 +68,25 @@ export function TodoItem({ todo }: TodoItemProps) {
       }[effectivePriority]
     : "";
 
-  // Cycle: TODO → IN_PROGRESS → DONE → TODO
+  const handleMutationError = (err: unknown) => {
+    showToast(
+      getErrorMessage(
+        err,
+        t("task.action_failed", "요청 처리에 실패했습니다."),
+      ),
+      "error",
+    );
+  };
+
+  // Cycle: TODO → IN_PROGRESS → DONE → TODO (virtual tasks complete directly)
   const handleToggle = () => {
     if (todo.isVirtual) {
       const realId = todo.id.replace(/^virtual-/, "").replace(/-\d+$/, "");
-      const targetDate = format(todo.dueDate, "yyyy-MM-dd");
-      completeVirtualTodo.mutate({ id: realId, targetDate });
+      const targetDate = format(parsedDueDate, "yyyy-MM-dd");
+      completeVirtualTodo.mutate(
+        { id: realId, targetDate },
+        { onError: handleMutationError },
+      );
       return;
     }
 
@@ -78,13 +97,16 @@ export function TodoItem({ todo }: TodoItemProps) {
           ? "DONE"
           : "TODO";
 
-    updateTodo.mutate({
-      id: todo.id,
-      updates: {
-        status: nextStatus,
-        completedAt: nextStatus === "DONE" ? new Date() : undefined,
+    updateTodo.mutate(
+      {
+        id: todo.id,
+        updates: {
+          status: nextStatus,
+          completedAt: nextStatus === "DONE" ? new Date() : undefined,
+        },
       },
-    });
+      { onError: handleMutationError },
+    );
   };
 
   const handleEditClick = (e: React.MouseEvent) => {
@@ -103,6 +125,7 @@ export function TodoItem({ todo }: TodoItemProps) {
           t("task.copied_to_today", "오늘 일정으로 복사되었습니다"),
           "success",
         ),
+      onError: handleMutationError,
     });
   };
 
@@ -117,8 +140,17 @@ export function TodoItem({ todo }: TodoItemProps) {
       : todo.id;
     // Close modal explicitly since @zebra/core ConfirmModal no longer fires onCancel on confirm
     setIsDeleteConfirmOpen(false);
-    deleteTodo.mutate(realId);
+    deleteTodo.mutate(realId, { onError: handleMutationError });
   };
+
+  // Virtual occurrences complete directly on click, so announce mark_complete accurately
+  const toggleAriaLabel = todo.isVirtual
+    ? t("task.mark_complete", "완료로 표시")
+    : isDone
+      ? t("task.mark_todo", "할 일로 표시")
+      : isInProgress
+        ? t("task.mark_complete", "완료로 표시")
+        : t("task.mark_in_progress", "진행중으로 표시");
 
   return (
     <>
@@ -140,20 +172,14 @@ export function TodoItem({ todo }: TodoItemProps) {
                 isInProgress && "text-blue-500",
                 !isDone && !isInProgress && "text-gray-400 dark:text-gray-500",
               )}
-              aria-label={
-                isDone
-                  ? t("task.mark_todo", "할 일로 표시")
-                  : isInProgress
-                    ? t("task.mark_complete", "완료로 표시")
-                    : t("task.mark_in_progress", "진행중으로 표시")
-              }
+              aria-label={toggleAriaLabel}
             >
               {isDone ? (
-                <CheckCircle2 className="h-5 w-5" />
+                <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
               ) : isInProgress ? (
-                <Clock className="h-5 w-5" />
+                <Clock className="h-5 w-5" aria-hidden="true" />
               ) : (
-                <Circle className="h-5 w-5" />
+                <Circle className="h-5 w-5" aria-hidden="true" />
               )}
             </button>
 
@@ -192,7 +218,7 @@ export function TodoItem({ todo }: TodoItemProps) {
                       variant="secondary"
                       className="px-1.5 py-0.5 text-[10px] flex items-center gap-1 whitespace-nowrap shrink-0 !bg-blue-50 !text-blue-600 dark:!bg-blue-900/30 dark:!text-blue-400"
                     >
-                      <Clock className="h-3 w-3" />
+                      <Clock className="h-3 w-3" aria-hidden="true" />
                       {t("task.in_progress", "진행중")}
                     </Badge>
                     {(todo.description ||
@@ -210,7 +236,7 @@ export function TodoItem({ todo }: TodoItemProps) {
                 <span
                   className={`whitespace-nowrap ${isOverdue ? "text-red-600 dark:text-red-400 font-semibold" : ""}`}
                 >
-                  {format(new Date(todo.dueDate), t("task.date_format"), {
+                  {format(parsedDueDate, t("task.date_format"), {
                     locale: getDateLocale(),
                   })}
                 </span>
@@ -221,7 +247,7 @@ export function TodoItem({ todo }: TodoItemProps) {
                       variant="secondary"
                       className="px-1.5 py-0.5 text-[10px] flex items-center gap-1 dark:bg-gray-700 dark:text-gray-300 whitespace-nowrap shrink-0 !bg-amber-50 !text-amber-700 dark:!bg-amber-900/30 dark:!text-amber-400"
                     >
-                      <Pin className="h-3 w-3" />
+                      <Pin className="h-3 w-3" aria-hidden="true" />
                       {t("task.pinned", "고정")}
                     </Badge>
                   </>
@@ -233,7 +259,7 @@ export function TodoItem({ todo }: TodoItemProps) {
                       variant="secondary"
                       className="px-1.5 py-0.5 text-[10px] flex items-center gap-1 dark:bg-gray-700 dark:text-gray-300 whitespace-nowrap shrink-0 !bg-sky-50 !text-sky-700 dark:!bg-sky-900/30 dark:!text-sky-400"
                     >
-                      <CopyPlus className="h-3 w-3" />
+                      <CopyPlus className="h-3 w-3" aria-hidden="true" />
                       {t("task.copied", "복사됨")}
                     </Badge>
                   </>
@@ -245,7 +271,7 @@ export function TodoItem({ todo }: TodoItemProps) {
                       variant="secondary"
                       className="px-1.5 py-0.5 text-[10px] flex items-center gap-1 dark:bg-gray-700 dark:text-gray-300 whitespace-nowrap shrink-0"
                     >
-                      <Repeat className="h-3 w-3" />
+                      <Repeat className="h-3 w-3" aria-hidden="true" />
                       {t(
                         `task.repeat_${todo.recurring?.type?.toLowerCase() || "none"}`,
                       )}
@@ -266,7 +292,7 @@ export function TodoItem({ todo }: TodoItemProps) {
                 className="h-7 w-7 text-gray-400 dark:text-gray-500 hover:text-green-600 dark:hover:text-green-400 flex-shrink-0 bg-transparent hover:bg-green-50 dark:hover:bg-green-900/20"
                 aria-label={t("task.copy_to_today", "오늘로 복사")}
               >
-                <CopyPlus className="h-3.5 w-3.5" />
+                <CopyPlus className="h-3.5 w-3.5" aria-hidden="true" />
               </Button>
             )}
             <Button
@@ -276,7 +302,7 @@ export function TodoItem({ todo }: TodoItemProps) {
               className="h-7 w-7 text-gray-400 dark:text-gray-500 hover:text-primary flex-shrink-0 bg-transparent hover:bg-primary/10 transition-colors"
               aria-label={t("common.edit")}
             >
-              <Edit2 className="h-3.5 w-3.5" />
+              <Edit2 className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
             <Button
               variant="ghost"
@@ -285,7 +311,7 @@ export function TodoItem({ todo }: TodoItemProps) {
               className="h-7 w-7 text-gray-400 dark:text-gray-500 hover:text-red-600 dark:hover:text-red-400 flex-shrink-0 bg-transparent hover:bg-red-50 dark:hover:bg-red-900/20"
               aria-label={t("common.delete")}
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
           </div>
         </div>
@@ -316,7 +342,7 @@ export function TodoItem({ todo }: TodoItemProps) {
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-700 rounded-md text-xs font-medium text-gray-700 dark:text-gray-300 hover:text-primary hover:border-primary/30 hover:bg-primary/5 transition-colors"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <Paperclip className="h-3.5 w-3.5" />
+                      <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
                       <span className="truncate max-w-[150px]">
                         {att.originalName}
                       </span>
@@ -336,7 +362,6 @@ export function TodoItem({ todo }: TodoItemProps) {
       <ConfirmModal
         isOpen={isDeleteConfirmOpen}
         title={t("task.delete_confirm_title", "할일 삭제")}
-        /* Force Tailwind to generate classes: bg-destructive bg-card text-card-foreground shadow-2xl */
         className="!bg-card !text-card-foreground !border !border-border shadow-2xl"
         message={
           todo.recurring.type !== "NONE"
@@ -347,6 +372,7 @@ export function TodoItem({ todo }: TodoItemProps) {
             : t("task.delete_confirm_msg", "정말 이 할일을 삭제하시겠습니까?")
         }
         confirmLabel={t("common.delete", "삭제")}
+        cancelLabel={t("common.cancel", "취소")}
         onConfirm={handleConfirmDelete}
         onCancel={() => setIsDeleteConfirmOpen(false)}
       />

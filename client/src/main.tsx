@@ -5,28 +5,33 @@ import "./shared/config/i18n";
 import "./app/styles/global.css";
 import { registerSW } from "virtual:pwa-register";
 
-// Register PWA service worker with periodic update checks
+const SW_PERIODIC_UPDATE_MS = 60 * 60 * 6 * 1000; // 6 hours
+const SW_FOCUS_THROTTLE_MS = 5 * 60 * 1000; // Max once per 5 minutes on focus
+
+// Register PWA service worker with periodic and throttled focus update checks
 registerSW({
   immediate: true,
   onRegisteredSW(_swUrl, r) {
-    // Periodically check for updates (every 6 hours)
     if (r) {
-      setInterval(
-        () => {
-          r.update();
-        },
-        60 * 60 * 6 * 1000,
-      );
+      let lastUpdateCheck = Date.now();
+      setInterval(() => {
+        lastUpdateCheck = Date.now();
+        void r.update();
+      }, SW_PERIODIC_UPDATE_MS);
 
-      // Check for updates when window regained focus
+      // Throttle focus-triggered updates so tab switching does not hammer SW checks
       window.addEventListener("focus", () => {
-        r.update();
+        const now = Date.now();
+        if (now - lastUpdateCheck >= SW_FOCUS_THROTTLE_MS) {
+          lastUpdateCheck = now;
+          void r.update();
+        }
       });
     }
   },
 });
 
-// 새 서비스워커가 활성화(controllerchange)되면 자동으로 페이지를 새로고침하여 캐시 잔류 방지
+// Automatically reload when a new service worker takes control to avoid stale cached bundles
 if ("serviceWorker" in navigator) {
   let refreshing = false;
   navigator.serviceWorker.addEventListener("controllerchange", () => {

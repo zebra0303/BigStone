@@ -1,10 +1,13 @@
 import { Router, Request, Response } from "express";
 import bcrypt from "bcrypt";
 import rateLimit from "express-rate-limit";
+import { formatInTimeZone } from "date-fns-tz";
+import { isValidSlackWebhookUrl } from "@zebra/core/server";
 import db from "../db/database";
 import {
   bumpAdminTokenVersion,
   isAdminRequest,
+  isCookieSecure,
   issueAdminCookie,
   requireAdmin,
 } from "../middleware/auth";
@@ -23,6 +26,8 @@ const authLimiter = rateLimit({
 // Account-level lockout after consecutive failed attempts (IP-independent)
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_BYTES = 72; // bcrypt silently truncates inputs beyond 72 UTF-8 bytes
 
 // Explicit allowlists prevent leaking secrets or writing arbitrary internal DB keys
 const PUBLIC_CONFIG_KEYS = new Set([
@@ -36,17 +41,28 @@ const ALLOWED_CONFIG_KEYS = new Set([
   ...PUBLIC_CONFIG_KEYS,
   "slack_webhook_url",
 ]);
+const ALLOWED_LANGUAGES = new Set(["ko", "en"]);
+const ALLOWED_FONT_FAMILIES = new Set([
+  'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"',
+  "'Pretendard', sans-serif",
+  "'NanumSquareNeo', sans-serif",
+  "'Noto Sans KR', sans-serif",
+  "'Nanum Myeongjo', serif",
+]);
 const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
 
-function isValidSlackWebhookUrl(url: string): boolean {
-  if (!url) return true;
+// In-memory promise queue serializes async bcrypt checks to eliminate lockout race conditions
+let authQueue: Promise<unknown> = Promise.resolve();
+function enqueueAuthAttempt<T>(task: () => Promise<T>): Promise<T> {
+  const next = authQueue.then(task, task);
+  authQueue = next.catch(() => undefined);
+  return next;
+}
+
+function isValidTimezone(tz: string): boolean {
   try {
-    const parsed = new URL(url);
-    return (
-      parsed.protocol === "https:" &&
-      parsed.hostname === "hooks.slack.com" &&
-      parsed.pathname.startsWith("/services/")
-    );
+    formatInTimeZone(new Date(), tz, "yyyy-MM-dd");
+    return true;
   } catch {
     return false;
   }
@@ -99,17 +115,20 @@ const recordLoginFailureTx = db.transaction(
   },
 );
 
-function checkAccountLocked(): { locked: boolean; remainingMs: number } {
-  const state = getLoginFailureState();
-  if (state.lockedUntil > 0) {
-    const remaining = state.lockedUntil - Date.now();
-    if (remaining > 0) {
-      return { locked: true, remainingMs: remaining };
+// Atomic lockout check + expired-lockout reset avoids TOCTOU races across attempts
+const checkAccountLockedTx = db.transaction(
+  (): { locked: boolean; remainingMs: number } => {
+    const state = getLoginFailureState();
+    if (state.lockedUntil > 0) {
+      const remaining = state.lockedUntil - Date.now();
+      if (remaining > 0) {
+        return { locked: true, remainingMs: remaining };
+      }
+      resetLoginFailureState();
     }
-    resetLoginFailureState();
-  }
-  return { locked: false, remainingMs: 0 };
-}
+    return { locked: false, remainingMs: 0 };
+  },
+);
 
 // 1. Check if admin is set up
 router.get("/status", (_req: Request, res: Response) => {
@@ -118,7 +137,8 @@ router.get("/status", (_req: Request, res: Response) => {
       .prepare("SELECT value FROM system_settings WHERE key = 'admin_password'")
       .get() as { value: string } | undefined;
     res.json({ isSetup: !!row });
-  } catch {
+  } catch (err) {
+    console.error("[Settings] Failed to check admin status:", err);
     res.status(500).json({ error: "Failed to check admin status" });
   }
 });
@@ -126,10 +146,15 @@ router.get("/status", (_req: Request, res: Response) => {
 // 2. Initial Setup (Set Password)
 router.post("/setup", authLimiter, async (req: Request, res: Response) => {
   const { password } = req.body ?? {};
-  if (typeof password !== "string" || password.length < 4) {
-    return res
-      .status(400)
-      .json({ error: "Password must be at least 4 characters" });
+  if (typeof password !== "string" || password.length < MIN_PASSWORD_LENGTH) {
+    return res.status(400).json({
+      error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters`,
+    });
+  }
+  if (Buffer.byteLength(password, "utf8") > MAX_PASSWORD_BYTES) {
+    return res.status(400).json({
+      error: `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`,
+    });
   }
 
   try {
@@ -148,52 +173,89 @@ router.post("/setup", authLimiter, async (req: Request, res: Response) => {
     ).run();
 
     res.json({ message: "Admin setup successful" });
-  } catch {
+  } catch (err) {
+    console.error("[Settings] Failed to complete admin setup:", err);
     res.status(500).json({ error: "Failed to complete admin setup" });
   }
 });
 
-// 3. Login
+// 3. Login (serialized to prevent concurrent bcrypt lockout bypass; allows legacy short passwords up to 72 bytes)
 router.post("/login", authLimiter, async (req: Request, res: Response) => {
   const { password } = req.body ?? {};
   if (typeof password !== "string" || !password) {
     return res.status(400).json({ error: "Password is required" });
   }
+  if (Buffer.byteLength(password, "utf8") > MAX_PASSWORD_BYTES) {
+    return res.status(400).json({
+      error: `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`,
+    });
+  }
 
   try {
-    const lockStatus = checkAccountLocked();
-    if (lockStatus.locked) {
-      const remainingMin = Math.ceil(lockStatus.remainingMs / 60000);
-      return res.status(429).json({
-        error: `Account locked due to too many failed attempts. Try again in ${remainingMin} minute(s).`,
-      });
-    }
-
-    const row = db
-      .prepare("SELECT value FROM system_settings WHERE key = 'admin_password'")
-      .get() as { value: string } | undefined;
-    if (!row) return res.status(400).json({ error: "Admin not set up yet" });
-
-    const match = await bcrypt.compare(password, row.value);
-    if (!match) {
-      const result = recordLoginFailureTx();
-      if (result.locked) {
-        const remainingMin = Math.ceil(result.remainingMs / 60000);
-        return res.status(429).json({
-          error: `Account locked after ${LOGIN_MAX_FAILURES} failed attempts. Try again in ${remainingMin} minute(s).`,
-        });
+    const result = await enqueueAuthAttempt(async () => {
+      const lockStatus = checkAccountLockedTx();
+      if (lockStatus.locked) {
+        const remainingMin = Math.ceil(lockStatus.remainingMs / 60000);
+        return {
+          status: 429,
+          body: {
+            error: `Account locked due to too many failed attempts. Try again in ${remainingMin} minute(s).`,
+          },
+          issueCookie: false,
+        };
       }
-      const attemptsLeft = Math.max(0, LOGIN_MAX_FAILURES - result.count);
-      return res.status(401).json({
-        error: `Incorrect password. ${attemptsLeft} attempt(s) remaining before lockout.`,
-      });
-    }
 
-    resetLoginFailureState();
-    issueAdminCookie(res);
-    res.json({ message: "Login successful" });
-  } catch {
-    res.status(500).json({ error: "Login failed" });
+      const row = db
+        .prepare(
+          "SELECT value FROM system_settings WHERE key = 'admin_password'",
+        )
+        .get() as { value: string } | undefined;
+      if (!row) {
+        return {
+          status: 400,
+          body: { error: "Admin not set up yet" },
+          issueCookie: false,
+        };
+      }
+
+      const match = await bcrypt.compare(password, row.value);
+      if (!match) {
+        const failure = recordLoginFailureTx();
+        if (failure.locked) {
+          const remainingMin = Math.ceil(failure.remainingMs / 60000);
+          return {
+            status: 429,
+            body: {
+              error: `Account locked after ${LOGIN_MAX_FAILURES} failed attempts. Try again in ${remainingMin} minute(s).`,
+            },
+            issueCookie: false,
+          };
+        }
+        const attemptsLeft = Math.max(0, LOGIN_MAX_FAILURES - failure.count);
+        return {
+          status: 401,
+          body: {
+            error: `Incorrect password. ${attemptsLeft} attempt(s) remaining before lockout.`,
+          },
+          issueCookie: false,
+        };
+      }
+
+      resetLoginFailureState();
+      return {
+        status: 200,
+        body: { message: "Login successful" },
+        issueCookie: true,
+      };
+    });
+
+    if (result.issueCookie) {
+      issueAdminCookie(res);
+    }
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error("[Settings] Login failed:", err);
+    return res.status(500).json({ error: "Login failed" });
   }
 });
 
@@ -203,17 +265,27 @@ router.post("/refresh", requireAdmin, (_req: Request, res: Response) => {
   res.json({ message: "Token refreshed" });
 });
 
-// 4-1. Logout
-router.post("/logout", (_req: Request, res: Response) => {
+// 4-1. Logout (revokes server-side token version when called by an authenticated admin)
+router.post("/logout", (req: Request, res: Response) => {
+  try {
+    if (isAdminRequest(req)) {
+      bumpAdminTokenVersion();
+    }
+  } catch (err) {
+    console.error(
+      "[Settings] Failed to bump token version during logout:",
+      err,
+    );
+  }
   res.clearCookie("admin_token", {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
+    secure: isCookieSecure(),
     sameSite: "strict",
   });
   res.json({ message: "Logged out successfully" });
 });
 
-// 4-2. Change password (Admin only)
+// 4-2. Change password (Admin only; enforces password policy and lockout state)
 router.put(
   "/password",
   requireAdmin,
@@ -228,36 +300,90 @@ router.put(
         .status(400)
         .json({ error: "Current password and new password are required" });
     }
-    if (newPassword.length < 4) {
-      return res
-        .status(400)
-        .json({ error: "New password must be at least 4 characters" });
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({
+        error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters`,
+      });
+    }
+    if (
+      Buffer.byteLength(currentPassword, "utf8") > MAX_PASSWORD_BYTES ||
+      Buffer.byteLength(newPassword, "utf8") > MAX_PASSWORD_BYTES
+    ) {
+      return res.status(400).json({
+        error: `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`,
+      });
     }
 
     try {
-      const row = db
-        .prepare(
-          "SELECT value FROM system_settings WHERE key = 'admin_password'",
-        )
-        .get() as { value: string } | undefined;
-      if (!row) return res.status(400).json({ error: "Admin not set up yet" });
+      const outcome = await enqueueAuthAttempt(async () => {
+        // Prevent password-change endpoint from bypassing account lockout
+        const lockStatus = checkAccountLockedTx();
+        if (lockStatus.locked) {
+          const remainingMin = Math.ceil(lockStatus.remainingMs / 60000);
+          return {
+            status: 429,
+            body: {
+              error: `Account locked due to too many failed attempts. Try again in ${remainingMin} minute(s).`,
+            },
+            newVersion: null as number | null,
+          };
+        }
 
-      const match = await bcrypt.compare(currentPassword, row.value);
-      if (!match) {
-        return res.status(401).json({ error: "Current password is incorrect" });
+        const row = db
+          .prepare(
+            "SELECT value FROM system_settings WHERE key = 'admin_password'",
+          )
+          .get() as { value: string } | undefined;
+        if (!row) {
+          return {
+            status: 400,
+            body: { error: "Admin not set up yet" },
+            newVersion: null as number | null,
+          };
+        }
+
+        const match = await bcrypt.compare(currentPassword, row.value);
+        if (!match) {
+          const failure = recordLoginFailureTx();
+          if (failure.locked) {
+            const remainingMin = Math.ceil(failure.remainingMs / 60000);
+            return {
+              status: 429,
+              body: {
+                error: `Account locked after ${LOGIN_MAX_FAILURES} failed attempts. Try again in ${remainingMin} minute(s).`,
+              },
+              newVersion: null as number | null,
+            };
+          }
+          return {
+            status: 401,
+            body: { error: "Current password is incorrect" },
+            newVersion: null as number | null,
+          };
+        }
+
+        const hash = await bcrypt.hash(newPassword, 10);
+        db.prepare(
+          "UPDATE system_settings SET value = ? WHERE key = 'admin_password'",
+        ).run(hash);
+        resetLoginFailureState();
+
+        // Revoke all previously issued tokens and issue a fresh cookie with the new version
+        const newVersion = bumpAdminTokenVersion();
+        return {
+          status: 200,
+          body: { message: "Password changed successfully" },
+          newVersion,
+        };
+      });
+
+      if (outcome.newVersion !== null) {
+        issueAdminCookie(res, outcome.newVersion);
       }
-
-      const hash = await bcrypt.hash(newPassword, 10);
-      db.prepare(
-        "UPDATE system_settings SET value = ? WHERE key = 'admin_password'",
-      ).run(hash);
-
-      // Revoke all previously issued tokens and issue a fresh cookie with the new version
-      const newVersion = bumpAdminTokenVersion();
-      issueAdminCookie(res, newVersion);
-      res.json({ message: "Password changed successfully" });
-    } catch {
-      res.status(500).json({ error: "Failed to change password" });
+      return res.status(outcome.status).json(outcome.body);
+    } catch (err) {
+      console.error("[Settings] Failed to change password:", err);
+      return res.status(500).json({ error: "Failed to change password" });
     }
   },
 );
@@ -282,7 +408,8 @@ router.get("/config", (req: Request, res: Response) => {
     if (!config.language) config.language = "ko";
 
     res.json(config);
-  } catch {
+  } catch (err) {
+    console.error("[Settings] Failed to load settings:", err);
     res.status(500).json({ error: "Failed to load settings" });
   }
 });
@@ -301,10 +428,14 @@ router.put("/config", requireAdmin, (req: Request, res: Response) => {
     return res.json({ message: "No updates provided" });
   }
 
-  // Validate sensitive & security-relevant fields before saving
+  // Validate all config values before persisting to DB
   for (const [key, rawValue] of entries) {
     const value = String(rawValue ?? "").trim();
-    if (key === "slack_webhook_url" && !isValidSlackWebhookUrl(value)) {
+    if (
+      key === "slack_webhook_url" &&
+      value &&
+      !isValidSlackWebhookUrl(value)
+    ) {
       return res.status(400).json({
         error:
           "Slack webhook URL must start with https://hooks.slack.com/services/",
@@ -315,6 +446,15 @@ router.put("/config", requireAdmin, (req: Request, res: Response) => {
     }
     if (key === "theme" && value && value !== "light" && value !== "dark") {
       return res.status(400).json({ error: "Invalid theme value" });
+    }
+    if (key === "language" && (!value || !ALLOWED_LANGUAGES.has(value))) {
+      return res.status(400).json({ error: "Invalid language value" });
+    }
+    if (key === "timezone" && (!value || !isValidTimezone(value))) {
+      return res.status(400).json({ error: "Invalid timezone value" });
+    }
+    if (key === "font_family" && value && !ALLOWED_FONT_FAMILIES.has(value)) {
+      return res.status(400).json({ error: "Invalid font family value" });
     }
   }
 
@@ -332,7 +472,8 @@ router.put("/config", requireAdmin, (req: Request, res: Response) => {
     upsertMany(entries);
 
     res.json({ message: "Settings updated successfully" });
-  } catch {
+  } catch (err) {
+    console.error("[Settings] Failed to update settings:", err);
     res.status(500).json({ error: "Failed to update settings" });
   }
 });

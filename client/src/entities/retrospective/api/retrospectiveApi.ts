@@ -1,4 +1,4 @@
-import { apiClient } from "./client";
+import { apiClient } from "@/shared/api";
 
 export interface TaskSummary {
   total: number;
@@ -27,7 +27,7 @@ export interface Retrospective {
   updatedAt: string;
 }
 
-// Migrated to @zebra/core ApiClient for consistent error handling and 401 session sync
+// Moved from shared/api to entities/retrospective to respect FSD domain boundaries
 export const retrospectiveApi = {
   getAll: async (): Promise<Retrospective[]> => {
     return apiClient.get<Retrospective[]>("/retrospectives");

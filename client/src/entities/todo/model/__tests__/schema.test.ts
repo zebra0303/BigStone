@@ -133,13 +133,17 @@ describe("TodoSchema", () => {
     expect(result.recurring.type).toBe("NONE");
   });
 
-  it("coerces various date string formats", () => {
+  it("parses YYYY-MM-DD as local midnight to prevent UTC-west off-by-one day shift", () => {
     const result = TodoSchema.parse({ ...validTodo, dueDate: "2026-03-23" });
     expect(result.dueDate).toBeInstanceOf(Date);
     expect(result.dueDate.getFullYear()).toBe(2026);
+    expect(result.dueDate.getMonth()).toBe(2); // March (0-indexed)
+    expect(result.dueDate.getDate()).toBe(23);
+    expect(result.dueDate.getHours()).toBe(0);
+    expect(result.dueDate.getMinutes()).toBe(0);
   });
 
-  it("allows null for optional fields", () => {
+  it("coerces null title to empty string and allows null for optional fields", () => {
     const result = TodoSchema.parse({
       ...validTodo,
       groupId: null,
@@ -151,7 +155,8 @@ describe("TodoSchema", () => {
       attachments: null,
     });
     expect(result.groupId).toBeNull();
-    expect(result.title).toBeNull();
+    expect(result.title).toBe("");
+    expect(result.title.toLowerCase()).toBe("");
     expect(result.completedAt).toBeNull();
   });
 

@@ -1,10 +1,4 @@
-/* Pretendard */
-@import url("https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css");
-/* NanumSquare Neo */
-@import url("https://hangeul.pstatic.net/hangeul_static/css/nanum-square-neo.css");
-/* Google Fonts (Noto Sans KR, Nanum Myeongjo) */
-@import url("https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@100..900&family=Nanum+Myeongjo:wght@400;700;800&display=swap");
-
+/* Webfonts are loaded dynamically on demand in shared/lib/theme.ts to avoid render-blocking 4 external CSS fetches */
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

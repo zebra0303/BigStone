@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Navigate } from "react-router-dom";
-import { AUTH_UNAUTHORIZED_EVENT, tryRefreshToken } from "@/shared/lib/errors";
+import { AUTH_UNAUTHORIZED_EVENT, tryRefreshToken } from "@/shared/lib";
 
 export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const [isAuthenticated, setIsAuthenticated] = useState(

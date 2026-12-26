@@ -1,5 +1,40 @@
 import { z } from "zod";
 
+const DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * Parse "YYYY-MM-DD" strings as local midnight instead of UTC midnight so users in
+ * UTC-west timezones do not experience off-by-one calendar day shifts.
+ */
+const safeLocalDateSchema = z.preprocess((val) => {
+  if (val instanceof Date) return val;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    const match = DATE_ONLY_REGEX.exec(trimmed);
+    if (match) {
+      return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+    }
+    const parsed = new Date(trimmed);
+    return Number.isNaN(parsed.getTime()) ? val : parsed;
+  }
+  return val;
+}, z.date());
+
+const nullableDateSchema = z.preprocess((val) => {
+  if (val === null || val === undefined) return val;
+  if (val instanceof Date) return val;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    const match = DATE_ONLY_REGEX.exec(trimmed);
+    if (match) {
+      return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+    }
+    const parsed = new Date(trimmed);
+    return Number.isNaN(parsed.getTime()) ? val : parsed;
+  }
+  return val;
+}, z.date().nullable().optional());
+
 export const TodoStatusSchema = z.enum(["TODO", "IN_PROGRESS", "DONE"]);
 export const TodoPrioritySchema = z.enum(["HIGH", "MEDIUM", "LOW"]);
 export const RecurringTypeSchema = z.enum([
@@ -47,18 +82,19 @@ export const AttachmentSchema = z.object({
 export const TodoSchema = z.object({
   id: z.string(),
   groupId: z.string().optional().nullable(),
-  title: z.string().optional().nullable(),
+  // Coerce null/undefined titles safely to "" so downstream string methods never throw
+  title: z.preprocess((val) => (val == null ? "" : val), z.string()),
   description: z.string().optional().nullable(),
   isImportant: z.boolean(), // deprecated fallback
   priority: TodoPrioritySchema.optional().nullable(),
   isPinned: z.boolean().optional().nullable(),
   isCopied: z.boolean().optional().nullable(),
-  dueDate: z.coerce.date(), // handles ISO string to Date conversion natively
+  dueDate: safeLocalDateSchema,
   status: TodoStatusSchema,
   recurring: RecurringConfigSchema,
   notification: TodoNotificationSchema.optional().nullable(),
   slackNotification: TodoSlackNotificationSchema.optional().nullable(),
-  completedAt: z.coerce.date().optional().nullable(),
+  completedAt: nullableDateSchema,
   isVirtual: z.boolean().optional().nullable(),
   attachments: z.array(AttachmentSchema).optional().nullable(),
 });
