@@ -1,6 +1,6 @@
 import { Router, Request, Response } from "express";
 import bcrypt from "bcrypt";
-import rateLimit from "express-rate-limit";
+import { rateLimit } from "express-rate-limit";
 import { formatInTimeZone } from "date-fns-tz";
 import { isValidSlackWebhookUrl } from "@zebra/core/server";
 import db from "../db/database";

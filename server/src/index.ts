@@ -7,7 +7,7 @@ import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
-import rateLimit from "express-rate-limit";
+import { rateLimit } from "express-rate-limit";
 import { AppError } from "@zebra/core/server";
 import { createCorsDelegate, parseAllowedOrigins } from "./middleware/cors";
 import db from "./db/database";
